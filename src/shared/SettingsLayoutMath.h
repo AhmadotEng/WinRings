@@ -50,14 +50,16 @@ namespace winrings
         double outerRadiusDip,
         double maxCenterDip) noexcept
     {
-        return std::clamp(outerRadiusDip + 28.0, 24.0, (std::max)(24.0, maxCenterDip));
+        return std::clamp(outerRadiusDip + 2.0, 24.0, (std::max)(24.0, maxCenterDip));
     }
 
     inline bool ShouldClipOverlayToActiveRegion(
         bool isOpen,
-        bool isDragOrReorderActive) noexcept
+        bool /*isDragOrReorderActive*/) noexcept
     {
-        return isOpen && !isDragOrReorderActive;
+        // Always keep the overlay tightly clipped to active ring geometry whenever open;
+        // never unclip the full 760x760 TOPMOST bounding box over other processes.
+        return isOpen;
     }
 
     inline bool IsRingSlotPressWithinOuterRadius(
@@ -65,7 +67,7 @@ namespace winrings
         double deadzoneDip,
         double outerRadiusDip) noexcept
     {
-        return distDip > deadzoneDip && distDip <= outerRadiusDip + 12.0;
+        return distDip > deadzoneDip && distDip <= outerRadiusDip + 2.0;
     }
 
     inline float ResolveSidebarIconHoverAlpha(

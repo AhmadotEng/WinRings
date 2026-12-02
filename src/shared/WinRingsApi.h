@@ -6,7 +6,7 @@
 #include "WinRingsIdentity.h"
 
 #define WINRINGS_ABI_VERSION      UINT32_C(0x00010000)
-#define WINRINGS_PRODUCT_VERSION  UINT32_C(0x00010000)
+#define WINRINGS_PRODUCT_VERSION  UINT32_C(0x00040100)
 
 enum WinRingsDllStatus : UINT32
 {

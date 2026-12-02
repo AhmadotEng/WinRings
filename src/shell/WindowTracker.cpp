@@ -2,10 +2,13 @@
 
 #include <Dwmapi.h>
 #include <Shellapi.h>
+#include <commoncontrols.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 #include <algorithm>
 #include <cwctype>
 
+#include "../shared/IconScaleMath.h"
 #include "../shared/RadialMath.h"
 #include "../shared/WinRingsIdentity.h"
 
@@ -111,6 +114,103 @@ namespace winrings
                 _wcsicmp(cls, WINRINGS_THUMBCARD_CLASS_W) == 0 ||
                 _wcsicmp(cls, WINRINGS_HOST_WINDOW_CLASS_W) == 0 ||
                 _wcsicmp(cls, WINRINGS_SHELL_CONTROL_CLASS_W) == 0;
+        }
+
+        int GetWicBitmapWidthPx(IWICBitmapSource* src) noexcept
+        {
+            if (!src)
+                return 0;
+            UINT w = 0, h = 0;
+            return SUCCEEDED(src->GetSize(&w, &h)) ? static_cast<int>(w) : 0;
+        }
+
+        Microsoft::WRL::ComPtr<IWICBitmapSource> CropTopLeftPaddedWicIfNeeded(
+            IWICImagingFactory* wic, IWICBitmapSource* src)
+        {
+            if (!wic || !src)
+                return src;
+            UINT w = 0, h = 0;
+            if (FAILED(src->GetSize(&w, &h)) || w < 64u || h < 64u || w > 512u || h > 512u)
+                return src;
+
+            const UINT stride = w * 4u;
+            std::vector<uint8_t> pixels(static_cast<size_t>(stride) * h, 0u);
+            if (FAILED(src->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data())))
+                return src;
+
+            const IconCropBox crop = DetectTopLeftPaddedIconCrop(
+                pixels.data(), static_cast<int>(w), static_cast<int>(h), static_cast<int>(stride));
+            if (!crop.needsCrop)
+                return src;
+
+            Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
+            if (FAILED(wic->CreateBitmapClipper(clipper.GetAddressOf())) || !clipper)
+                return src;
+            const WICRect rc{ crop.x, crop.y, crop.width, crop.height };
+            if (FAILED(clipper->Initialize(src, &rc)))
+                return src;
+            return clipper;
+        }
+
+        Microsoft::WRL::ComPtr<IWICBitmapSource> ConvertHBitmapToWicPbgra(
+            IWICImagingFactory* wic, HBITMAP hbm)
+        {
+            if (!wic || !hbm)
+                return nullptr;
+
+            BITMAP bm{};
+            if (GetObjectW(hbm, sizeof(bm), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+                return nullptr;
+
+            WICBitmapAlphaChannelOption alphaOpt = WICBitmapUseAlpha;
+            if (bm.bmBitsPixel == 32)
+            {
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = bm.bmWidth;
+                bmi.bmiHeader.biHeight = -bm.bmHeight;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+
+                std::vector<DWORD> pixels(static_cast<size_t>(bm.bmWidth) * static_cast<size_t>(bm.bmHeight), 0);
+                HDC hdc = GetDC(nullptr);
+                const int rows = hdc ? GetDIBits(hdc, hbm, 0, static_cast<UINT>(bm.bmHeight),
+                    pixels.data(), &bmi, DIB_RGB_COLORS) : 0;
+                if (hdc)
+                    ReleaseDC(nullptr, hdc);
+
+                if (rows > 0)
+                {
+                    bool hasAnyAlpha = false;
+                    for (DWORD px : pixels)
+                    {
+                        if ((px & 0xFF000000u) != 0)
+                        {
+                            hasAnyAlpha = true;
+                            break;
+                        }
+                    }
+                    alphaOpt = hasAnyAlpha ? WICBitmapUseAlpha : WICBitmapIgnoreAlpha;
+                }
+            }
+            else
+            {
+                alphaOpt = WICBitmapIgnoreAlpha;
+            }
+
+            Microsoft::WRL::ComPtr<IWICBitmap> wicBmp;
+            if (FAILED(wic->CreateBitmapFromHBITMAP(hbm, nullptr, alphaOpt, wicBmp.GetAddressOf())) || !wicBmp)
+                return nullptr;
+
+            Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+            if (FAILED(wic->CreateFormatConverter(converter.GetAddressOf())) || !converter)
+                return nullptr;
+            if (FAILED(converter->Initialize(wicBmp.Get(), GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+                return nullptr;
+
+            return CropTopLeftPaddedWicIfNeeded(wic, converter.Get());
         }
     } // namespace
 
@@ -489,23 +589,74 @@ namespace winrings
             WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
             return nullptr;
 
-        return converter;
+        return CropTopLeftPaddedWicIfNeeded(m_wicFactory.Get(), converter.Get());
     }
 
     Microsoft::WRL::ComPtr<IWICBitmapSource> WindowTracker::GetShellIconBitmap(const std::wstring& path)
     {
-        if (path.empty())
+        if (path.empty() || !m_wicFactory)
             return nullptr;
         const std::wstring cacheKey = L"path:" + ToLowerCopy(path);
         if (auto it = m_iconCache.find(cacheKey); it != m_iconCache.end())
             return it->second;
 
-        SHFILEINFOW shfi{};
-        if (!SHGetFileInfoW(path.c_str(), 0, &shfi, sizeof(shfi), SHGFI_ICON | SHGFI_LARGEICON) || !shfi.hIcon)
-            return nullptr;
+        Microsoft::WRL::ComPtr<IWICBitmapSource> bmp;
 
-        auto bmp = ConvertHIconToWic(shfi.hIcon);
-        DestroyIcon(shfi.hIcon);
+        // 1. Prefer high-res 128x128 native Windows Shell icon via IShellItemImageFactory
+        //    (extracts crisp 128-256px Fluent icons for EXEs, shortcuts, folders, and files).
+        Microsoft::WRL::ComPtr<IShellItem> shellItem;
+        if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(shellItem.GetAddressOf()))) && shellItem)
+        {
+            Microsoft::WRL::ComPtr<IShellItemImageFactory> imgFactory;
+            if (SUCCEEDED(shellItem.As(&imgFactory)) && imgFactory)
+            {
+                HBITMAP hbm = nullptr;
+                if (SUCCEEDED(imgFactory->GetImage(
+                    SIZE{ kPreferredIconExtractPx, kPreferredIconExtractPx },
+                    SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbm)) && hbm)
+                {
+                    bmp = ConvertHBitmapToWicPbgra(m_wicFactory.Get(), hbm);
+                    DeleteObject(hbm);
+                }
+            }
+        }
+
+        // 2. Fallback to system image list SHIL_JUMBO (256px) / SHIL_EXTRALARGE (48px)
+        if (!bmp)
+        {
+            SHFILEINFOW shfi{};
+            if (SHGetFileInfoW(path.c_str(), 0, &shfi, sizeof(shfi), SHGFI_SYSICONINDEX))
+            {
+                constexpr int kLists[] = { SHIL_JUMBO, SHIL_EXTRALARGE };
+                for (int listId : kLists)
+                {
+                    Microsoft::WRL::ComPtr<IImageList> imgList;
+                    if (SUCCEEDED(SHGetImageList(listId, __uuidof(IImageList), reinterpret_cast<void**>(imgList.GetAddressOf()))) && imgList)
+                    {
+                        HICON hIcon = nullptr;
+                        if (SUCCEEDED(imgList->GetIcon(shfi.iIcon, ILD_TRANSPARENT, &hIcon)) && hIcon)
+                        {
+                            bmp = ConvertHIconToWic(hIcon);
+                            DestroyIcon(hIcon);
+                            if (bmp)
+                                break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Final fallback: classic 32x32 SHGFI_LARGEICON
+        if (!bmp)
+        {
+            SHFILEINFOW shfi{};
+            if (SHGetFileInfoW(path.c_str(), 0, &shfi, sizeof(shfi), SHGFI_ICON | SHGFI_LARGEICON) && shfi.hIcon)
+            {
+                bmp = ConvertHIconToWic(shfi.hIcon);
+                DestroyIcon(shfi.hIcon);
+            }
+        }
+
         if (bmp)
             m_iconCache.emplace(cacheKey, bmp);
         return bmp;
@@ -513,17 +664,48 @@ namespace winrings
 
     Microsoft::WRL::ComPtr<IWICBitmapSource> WindowTracker::GetStockIconBitmap(int stockIconId)
     {
+        if (!m_wicFactory)
+            return nullptr;
         const std::wstring cacheKey = L"stock:" + std::to_wstring(stockIconId);
         if (auto it = m_iconCache.find(cacheKey); it != m_iconCache.end())
             return it->second;
 
-        SHSTOCKICONINFO sii{ sizeof(sii) };
-        if (FAILED(SHGetStockIconInfo(static_cast<SHSTOCKICONID>(stockIconId),
-            SHGSI_ICON | SHGSI_LARGEICON, &sii)) || !sii.hIcon)
-            return nullptr;
+        Microsoft::WRL::ComPtr<IWICBitmapSource> bmp;
 
-        auto bmp = ConvertHIconToWic(sii.hIcon);
-        DestroyIcon(sii.hIcon);
+        // 1. Pull high-res 256px (SHIL_JUMBO) or 48px (SHIL_EXTRALARGE) stock icon (e.g. Recycle Bin, Folder)
+        SHSTOCKICONINFO siiIdx{ sizeof(siiIdx) };
+        if (SUCCEEDED(SHGetStockIconInfo(static_cast<SHSTOCKICONID>(stockIconId), SHGSI_SYSICONINDEX, &siiIdx)))
+        {
+            constexpr int kLists[] = { SHIL_JUMBO, SHIL_EXTRALARGE };
+            for (int listId : kLists)
+            {
+                Microsoft::WRL::ComPtr<IImageList> imgList;
+                if (SUCCEEDED(SHGetImageList(listId, __uuidof(IImageList), reinterpret_cast<void**>(imgList.GetAddressOf()))) && imgList)
+                {
+                    HICON hIcon = nullptr;
+                    if (SUCCEEDED(imgList->GetIcon(siiIdx.iSysImageIndex, ILD_TRANSPARENT, &hIcon)) && hIcon)
+                    {
+                        bmp = ConvertHIconToWic(hIcon);
+                        DestroyIcon(hIcon);
+                        if (bmp)
+                            break;
+                    }
+                }
+            }
+        }
+
+        // 2. Final fallback: SHGSI_LARGEICON
+        if (!bmp)
+        {
+            SHSTOCKICONINFO sii{ sizeof(sii) };
+            if (SUCCEEDED(SHGetStockIconInfo(static_cast<SHSTOCKICONID>(stockIconId),
+                SHGSI_ICON | SHGSI_LARGEICON, &sii)) && sii.hIcon)
+            {
+                bmp = ConvertHIconToWic(sii.hIcon);
+                DestroyIcon(sii.hIcon);
+            }
+        }
+
         if (bmp)
             m_iconCache.emplace(cacheKey, bmp);
         return bmp;
@@ -531,7 +713,8 @@ namespace winrings
 
     Microsoft::WRL::ComPtr<IWICBitmapSource> WindowTracker::GetWindowIconBitmap(HWND hwnd, const std::wstring& exePath)
     {
-        if (!exePath.empty() && _wcsicmp(FileNameOf(exePath).c_str(), L"explorer.exe") == 0)
+        const std::wstring exeName = FileNameOf(exePath);
+        if (!exePath.empty() && _wcsicmp(exeName.c_str(), L"explorer.exe") == 0)
             return GetShellIconBitmap(exePath);
 
         if (!exePath.empty())
@@ -539,6 +722,23 @@ namespace winrings
             const std::wstring cacheKey = L"win:" + ToLowerCopy(exePath);
             if (auto it = m_iconCache.find(cacheKey); it != m_iconCache.end())
                 return it->second;
+        }
+
+        const bool isGenericHost = IsGenericWindowHostExe(exeName);
+
+        // For regular native apps, try the high-res 128-256px EXE shell icon first so we never
+        // settle for a blurry 32x32 WM_GETICON when a crisp high-res icon exists in the binary.
+        Microsoft::WRL::ComPtr<IWICBitmapSource> shellBmp;
+        int shellW = 0;
+        if (!exePath.empty())
+        {
+            shellBmp = GetShellIconBitmap(exePath);
+            shellW = GetWicBitmapWidthPx(shellBmp.Get());
+            if (!isGenericHost && shellW >= 64)
+            {
+                m_iconCache.emplace(L"win:" + ToLowerCopy(exePath), shellBmp);
+                return shellBmp;
+            }
         }
 
         HICON hIcon = nullptr;
@@ -552,16 +752,17 @@ namespace winrings
         if (!hIcon)
             hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICONSM));
 
-        if (!hIcon)
-            return GetShellIconBitmap(exePath);
+        Microsoft::WRL::ComPtr<IWICBitmapSource> winBmp = hIcon ? ConvertHIconToWic(hIcon) : nullptr;
+        const int winW = GetWicBitmapWidthPx(winBmp.Get());
 
-        auto bmp = ConvertHIconToWic(hIcon);
-        if (!bmp)
-            return GetShellIconBitmap(exePath);
+        Microsoft::WRL::ComPtr<IWICBitmapSource> chosen =
+            ShouldPreferShellIconOverWindowIcon(isGenericHost, shellW, winW) ? shellBmp : winBmp;
+        if (!chosen)
+            chosen = shellBmp ? shellBmp : winBmp;
 
-        if (!exePath.empty())
-            m_iconCache.emplace(L"win:" + ToLowerCopy(exePath), bmp);
-        return bmp;
+        if (chosen && !exePath.empty() && !isGenericHost)
+            m_iconCache.emplace(L"win:" + ToLowerCopy(exePath), chosen);
+        return chosen;
     }
 
     void WindowTracker::ActivateWindow(HWND target, bool centerOnActiveMonitor, bool pointerFollow)

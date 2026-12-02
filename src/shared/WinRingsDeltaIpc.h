@@ -57,6 +57,7 @@ namespace winrings
         uint8_t gestureHoldReleaseSwitch = 1;
         uint8_t doubleTapLastApp = 1;
         uint8_t pointerFollow = 1;
+        double thumbnailScale = 1.0;
 
         // Triggers array
         uint32_t triggerCount = 0;
@@ -105,6 +106,7 @@ namespace winrings
         pkt.gestureHoldReleaseSwitch = cfg.gestureHoldReleaseSwitch ? 1 : 0;
         pkt.doubleTapLastApp = cfg.doubleTapLastApp ? 1 : 0;
         pkt.pointerFollow = cfg.pointerFollow ? 1 : 0;
+        pkt.thumbnailScale = std::clamp(cfg.thumbnailScale, 0.70, 1.50);
         return pkt;
     }
 
@@ -189,6 +191,8 @@ namespace winrings
             cfg.gestureHoldReleaseSwitch = (pkt.gestureHoldReleaseSwitch != 0);
             cfg.doubleTapLastApp = (pkt.doubleTapLastApp != 0);
             cfg.pointerFollow = (pkt.pointerFollow != 0);
+            if (pkt.thumbnailScale >= 0.5 && pkt.thumbnailScale <= 2.0)
+                cfg.thumbnailScale = std::clamp(pkt.thumbnailScale, 0.70, 1.50);
             return true;
 
         case DeltaOp::SetTriggers:

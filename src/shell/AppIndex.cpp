@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cwctype>
 
+#include "../shared/IconScaleMath.h"
 #include "../shared/SearchMatch.h"
 
 namespace winrings
@@ -154,6 +155,27 @@ namespace winrings
                 WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
                 return nullptr;
 
+            UINT w = 0, h = 0;
+            if (SUCCEEDED(converter->GetSize(&w, &h)) && w >= 64u && h >= 64u && w <= 512u && h <= 512u)
+            {
+                const UINT stride = w * 4u;
+                std::vector<uint8_t> raw(static_cast<size_t>(stride) * h, 0u);
+                if (SUCCEEDED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(raw.size()), raw.data())))
+                {
+                    const IconCropBox crop = DetectTopLeftPaddedIconCrop(
+                        raw.data(), static_cast<int>(w), static_cast<int>(h), static_cast<int>(stride));
+                    if (crop.needsCrop)
+                    {
+                        Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
+                        if (SUCCEEDED(wic->CreateBitmapClipper(clipper.GetAddressOf())) && clipper)
+                        {
+                            const WICRect rc{ crop.x, crop.y, crop.width, crop.height };
+                            if (SUCCEEDED(clipper->Initialize(converter.Get(), &rc)))
+                                return clipper;
+                        }
+                    }
+                }
+            }
             return converter;
         }
 
@@ -541,7 +563,8 @@ namespace winrings
             if (SUCCEEDED(shellItem.As(&imgFactory)) && imgFactory)
             {
                 HBITMAP hbm = nullptr;
-                if (SUCCEEDED(imgFactory->GetImage(SIZE{ 64, 64 },
+                if (SUCCEEDED(imgFactory->GetImage(
+                    SIZE{ kPreferredIconExtractPx, kPreferredIconExtractPx },
                     SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbm)) && hbm)
                 {
                     result = HBitmapToWicPbgra(wicFactory, hbm);

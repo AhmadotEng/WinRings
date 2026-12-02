@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "../shared/IconScaleMath.h"
 #include "../shared/SearchMatch.h"
 #include "AppIndex.h"
 
@@ -130,8 +131,34 @@ namespace winrings
             if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
                 WICDecodeMetadataCacheOnLoad, decoder.GetAddressOf())) || !decoder)
                 return nullptr;
+            UINT frameCount = 0;
+            if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0)
+                return nullptr;
+
+            uint32_t bestFrameIdx = 0;
+            if (frameCount > 1)
+            {
+                std::vector<std::pair<uint32_t, uint32_t>> sizes;
+                sizes.reserve(frameCount);
+                for (UINT i = 0; i < frameCount; ++i)
+                {
+                    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> probe;
+                    UINT fw = 0, fh = 0;
+                    if (SUCCEEDED(decoder->GetFrame(i, probe.GetAddressOf())) && probe &&
+                        SUCCEEDED(probe->GetSize(&fw, &fh)))
+                    {
+                        sizes.emplace_back(fw, fh);
+                    }
+                    else
+                    {
+                        sizes.emplace_back(0u, 0u);
+                    }
+                }
+                bestFrameIdx = SelectBestIconFrameIndex(sizes);
+            }
+
             Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-            if (FAILED(decoder->GetFrame(0, frame.GetAddressOf())) || !frame)
+            if (FAILED(decoder->GetFrame(bestFrameIdx, frame.GetAddressOf())) || !frame)
                 return nullptr;
             Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
             if (FAILED(wic->CreateFormatConverter(converter.GetAddressOf())) || !converter)
@@ -171,7 +198,7 @@ namespace winrings
                 return nullptr;
 
             Microsoft::WRL::ComPtr<IWICBitmap> bmp;
-            if (FAILED(wic->CreateBitmap(64, 64, GUID_WICPixelFormat32bppPBGRA,
+            if (FAILED(wic->CreateBitmap(128, 128, GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapCacheOnDemand, bmp.GetAddressOf())) || !bmp)
                 return nullptr;
 
@@ -194,6 +221,7 @@ namespace winrings
             };
 
             rt->BeginDraw();
+            rt->SetTransform(D2D1::Matrix3x2F::Scale(2.0f, 2.0f));
             rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
@@ -392,7 +420,7 @@ namespace winrings
                 return baseIcon;
 
             Microsoft::WRL::ComPtr<IWICBitmap> bmp;
-            if (FAILED(wic->CreateBitmap(64, 64, GUID_WICPixelFormat32bppPBGRA,
+            if (FAILED(wic->CreateBitmap(128, 128, GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapCacheOnDemand, bmp.GetAddressOf())) || !bmp)
                 return baseIcon;
 
@@ -404,8 +432,20 @@ namespace winrings
             if (FAILED(factory->CreateWicBitmapRenderTarget(bmp.Get(), props, rt.GetAddressOf())) || !rt)
                 return baseIcon;
 
+            Microsoft::WRL::ComPtr<IWICBitmapSource> scaledBase = baseIcon;
+            UINT bw = 0, bh = 0;
+            if (SUCCEEDED(baseIcon->GetSize(&bw, &bh)) && (bw != 128u || bh != 128u))
+            {
+                Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+                if (SUCCEEDED(wic->CreateBitmapScaler(scaler.GetAddressOf())) && scaler &&
+                    SUCCEEDED(scaler->Initialize(baseIcon, 128u, 128u, WICBitmapInterpolationModeHighQualityCubic)))
+                {
+                    scaledBase = scaler;
+                }
+            }
+
             Microsoft::WRL::ComPtr<ID2D1Bitmap> d2dBase;
-            rt->CreateBitmapFromWicBitmap(baseIcon, d2dBase.GetAddressOf());
+            rt->CreateBitmapFromWicBitmap(scaledBase.Get(), d2dBase.GetAddressOf());
             if (!d2dBase)
                 return baseIcon;
 
@@ -417,7 +457,8 @@ namespace winrings
             rt->BeginDraw();
             rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt->Clear(D2D1::ColorF(0, 0, 0, 0));
-            rt->DrawBitmap(d2dBase.Get(), D2D1::RectF(0, 0, 64, 64));
+            rt->DrawBitmap(d2dBase.Get(), D2D1::RectF(0, 0, 128, 128));
+            rt->SetTransform(D2D1::Matrix3x2F::Scale(2.0f, 2.0f));
 
             if (borderBr && blueBr && goldBr)
             {
@@ -483,8 +524,7 @@ namespace winrings
             });
 
             const int limit = std::clamp(maxItems, 1, 9);
-            const int fileLimit = (limit >= 2) ? (std::min)(limit, 7) : limit;
-            for (int i = 0; i < static_cast<int>(entries.size()) && i < fileLimit; ++i)
+            for (int i = 0; i < static_cast<int>(entries.size()) && i < limit; ++i)
             {
                 RingSlot sub;
                 sub.id = L"file-" + std::to_wstring(i);
@@ -494,17 +534,6 @@ namespace winrings
                 sub.iconBitmap = tracker.GetShellIconBitmap(entries[i].fullPath);
                 sub.isPinned = false;
                 folderSlot.subItems.push_back(std::move(sub));
-            }
-            if (limit >= 2)
-            {
-                RingSlot openDir;
-                openDir.id = L"folder-open";
-                openDir.kind = SlotKind::Folder;
-                openDir.label = L"Open in Explorer";
-                openDir.pathOrUrl = folderPath;
-                openDir.iconBitmap = tracker.GetStockIconBitmap(SIID_FOLDER);
-                openDir.isPinned = false;
-                folderSlot.subItems.push_back(std::move(openDir));
             }
         }
 

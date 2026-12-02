@@ -70,7 +70,8 @@ namespace winrings
     {
         m_triggerHeld = false;
         m_mouseTrigger = false;
-        m_dismissedLockedOnPress = false;
+        m_dismissedSource = DismissedPressSource::None;
+        m_swallowedLeftDownForChord = false;
         m_activeBinding = {};
         m_soloModCandidate = false;
         m_soloModVk = 0;
@@ -276,7 +277,6 @@ namespace winrings
         {
             if (m_callbacks.onDoubleTapLastApp)
                 m_callbacks.onDoubleTapLastApp();
-            m_dismissedLockedOnPress = true;
             return true;
         }
         return false;
@@ -318,12 +318,12 @@ namespace winrings
             if (ringOpen && !winHeld && kb->vkCode == VK_ESCAPE)
             {
                 m_triggerHeld = false;
-                m_dismissedLockedOnPress = false;
+                m_dismissedSource = DismissedPressSource::None;
                 if (m_callbacks.onCancelRequested) m_callbacks.onCancelRequested();
                 return 1;
             }
 
-            if (!m_triggerHeld && !m_dismissedLockedOnPress)
+            if (!m_triggerHeld && m_dismissedSource != DismissedPressSource::Keyboard)
             {
                 const int chordIdx = FindMatchingKeyChord(kb->vkCode, false);
                 if (chordIdx >= 0)
@@ -331,6 +331,7 @@ namespace winrings
                     const TriggerBinding& matched = m_config.triggers[static_cast<size_t>(chordIdx)];
                     if (TryConsumeDoubleTapOnPress(matched.profileId))
                     {
+                        m_dismissedSource = DismissedPressSource::Keyboard;
                         if ((matched.modifiers & (MOD_WIN | MOD_ALT)) != 0)
                             InjectModifierMaskTap();
                         return 1;
@@ -338,7 +339,7 @@ namespace winrings
                     if (ringOpen && sticky && m_config.gestureTapOpenClose && IsSameOpenProfile(matched.profileId))
                     {
                         if (m_callbacks.onCancelRequested) m_callbacks.onCancelRequested();
-                        m_dismissedLockedOnPress = true;
+                        m_dismissedSource = DismissedPressSource::Keyboard;
                         return 1;
                     }
                     StartTrigger(false, matched);
@@ -375,7 +376,7 @@ namespace winrings
                 if (ringOpen)
                 {
                     m_triggerHeld = false;
-                    m_dismissedLockedOnPress = false;
+                    m_dismissedSource = DismissedPressSource::None;
                     if (m_callbacks.onCancelRequested)
                         m_callbacks.onCancelRequested();
                 }
@@ -448,11 +449,11 @@ namespace winrings
                 m_winKeyDown = false;
                 m_winKeyDownQpc = 0;
             }
-            if (m_dismissedLockedOnPress)
+            if (m_dismissedSource == DismissedPressSource::Keyboard)
             {
                 if (!IsModifierVk(normVk))
                 {
-                    m_dismissedLockedOnPress = false;
+                    m_dismissedSource = DismissedPressSource::None;
                     return 1;
                 }
                 return CallNextHookEx(m_keyboardHook, code, wp, lp);
@@ -566,7 +567,7 @@ namespace winrings
 
         if (msg == WM_MOUSEWHEEL && ringOpen &&
             m_config.scrollWheelMode != ScrollWheelBehavior::Disabled &&
-            (!trayPreview || (m_callbacks.isPointInOverlay && m_callbacks.isPointInOverlay(ms->pt))))
+            ((!sticky && !trayPreview) || (m_callbacks.isPointInOverlay && m_callbacks.isPointInOverlay(ms->pt))))
         {
             const short delta = static_cast<short>(HIWORD(ms->mouseData));
             if (delta != 0)
@@ -577,54 +578,76 @@ namespace winrings
             }
         }
 
-        // Right+Left chord trigger support (non-blocking for normal right-click)
-        const int rlIdx = FindRightLeftChordTrigger();
-        if (rlIdx >= 0 || m_chordActive)
+        // Unconditionally clear right-button tracking on ANY WM_RBUTTONUP (even if modifiers changed
+        // or no Right+Left chord binding is currently matched) so m_rightButtonDown can NEVER get stuck.
+        if (msg == WM_RBUTTONUP)
         {
-            if (msg == WM_RBUTTONDOWN)
+            m_rightButtonDown = false;
+            if (m_chordActive)
             {
-                m_rightButtonDown = true;
+                m_chordActive = false;
+                if (m_triggerHeld)
+                    EndTrigger();
+                return 1;
             }
-            else if (msg == WM_LBUTTONDOWN && m_rightButtonDown && !m_triggerHeld && rlIdx >= 0)
+        }
+
+        // Right+Left chord trigger support (non-blocking for normal right-click, and NEVER steals left-click
+        // unless hardware VK_RBUTTON is verified physically held right now).
+        const int rlIdx = FindRightLeftChordTrigger();
+        if (msg == WM_RBUTTONDOWN && rlIdx >= 0)
+        {
+            m_rightButtonDown = true;
+        }
+        else if (msg == WM_LBUTTONDOWN)
+        {
+            const bool asyncRightDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+            if (!asyncRightDown)
+            {
+                m_rightButtonDown = false;
+                m_chordActive = false;
+                m_swallowedLeftDownForChord = false;
+            }
+            if (CanSwallowLeftDownForRightLeftChord(rlIdx >= 0, m_rightButtonDown, asyncRightDown, m_triggerHeld))
             {
                 const TriggerBinding& matched = m_config.triggers[static_cast<size_t>(rlIdx)];
                 if (TryConsumeDoubleTapOnPress(matched.profileId))
+                {
+                    m_dismissedSource = DismissedPressSource::RightLeftChord;
+                    m_swallowedLeftDownForChord = true;
                     return 1;
+                }
                 if (ringOpen && sticky && m_config.gestureTapOpenClose && IsSameOpenProfile(matched.profileId))
                 {
                     if (m_callbacks.onCancelRequested) m_callbacks.onCancelRequested();
-                    m_dismissedLockedOnPress = true;
+                    m_dismissedSource = DismissedPressSource::RightLeftChord;
+                    m_swallowedLeftDownForChord = true;
                     return 1;
                 }
                 m_chordActive = true;
+                m_swallowedLeftDownForChord = true;
                 StartTrigger(true, matched);
                 return 1;
             }
-            else if (msg == WM_LBUTTONUP && m_dismissedLockedOnPress)
+        }
+        else if (msg == WM_LBUTTONUP && CanSwallowLeftUpForRightLeftChord(m_swallowedLeftDownForChord))
+        {
+            m_swallowedLeftDownForChord = false;
+            if (m_dismissedSource == DismissedPressSource::RightLeftChord)
             {
-                m_dismissedLockedOnPress = false;
+                m_dismissedSource = DismissedPressSource::None;
                 return 1;
             }
-            else if (msg == WM_LBUTTONUP && m_chordActive && m_triggerHeld)
+            if (m_chordActive && m_triggerHeld)
             {
                 m_chordActive = false;
                 EndTrigger();
                 return 1;
             }
-            else if (msg == WM_RBUTTONUP)
-            {
-                m_rightButtonDown = false;
-                if (m_chordActive)
-                {
-                    m_chordActive = false;
-                    if (m_triggerHeld)
-                        EndTrigger();
-                    return 1;
-                }
-            }
+            return 1;
         }
 
-        // Standard mouse button triggers (with optional modifier filter)
+        // Standard mouse button triggers (SideBack, SideForward, Middle — never Left/Right)
         bool isMouseUp = false;
         const int mouseIdx = FindMatchingMouseTrigger(msg, ms->mouseData, isMouseUp);
         if (mouseIdx >= 0)
@@ -633,19 +656,22 @@ namespace winrings
             {
                 const TriggerBinding& matched = m_config.triggers[static_cast<size_t>(mouseIdx)];
                 if (TryConsumeDoubleTapOnPress(matched.profileId))
+                {
+                    m_dismissedSource = DismissedPressSource::MouseButton;
                     return 1;
+                }
                 if (ringOpen && sticky && m_config.gestureTapOpenClose && IsSameOpenProfile(matched.profileId))
                 {
                     if (m_callbacks.onCancelRequested) m_callbacks.onCancelRequested();
-                    m_dismissedLockedOnPress = true;
+                    m_dismissedSource = DismissedPressSource::MouseButton;
                     return 1;
                 }
                 StartTrigger(true, matched);
                 return 1;
             }
-            if (isMouseUp && m_dismissedLockedOnPress)
+            if (isMouseUp && m_dismissedSource == DismissedPressSource::MouseButton)
             {
-                m_dismissedLockedOnPress = false;
+                m_dismissedSource = DismissedPressSource::None;
                 return 1;
             }
             if (isMouseUp && m_triggerHeld && m_mouseTrigger &&

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <unordered_set>
 
+#include "../shared/IconScaleMath.h"
 #include "../shared/SearchMatch.h"
 #include "../shared/SettingsLayoutMath.h"
 #include "../shared/WinRingsDeltaIpc.h"
@@ -24,6 +25,9 @@ namespace winrings
         constexpr double kCenterDip = kOverlayDip * 0.5;
         constexpr UINT_PTR kAnimTimerId = 101;
         constexpr UINT kAnimIntervalMs = 16;
+        constexpr UINT_PTR kBgSampleTimerId = 102;
+        constexpr UINT kBgSampleIntervalMs = 50;
+        constexpr int kArcOutlineTexSize = 64;
         constexpr double kOpenDurationMs = 120.0;
         constexpr double kIdleSlotScale = 0.90;
         constexpr double kSelectedSlotScale = 1.20;
@@ -106,6 +110,7 @@ namespace winrings
             nullptr, nullptr, m_instance, this);
         if (!m_hwnd)
             return false;
+        UpdateOverlayHitRegion();
 
         m_wcaBackdropActive = CreateWcaBackdropWindow();
 
@@ -140,6 +145,7 @@ namespace winrings
             m_dropTarget = nullptr;
         }
         m_thumbPool.Shutdown();
+        ReleaseOutlineCaptureResources();
         ReleaseGraphicsDevices();
         DestroyWcaBackdropWindow();
         if (m_hwnd)
@@ -429,8 +435,8 @@ namespace winrings
             }
             else
             {
-                constexpr int kArcSteps = 44;
-                constexpr int kCapSteps = 14;
+                constexpr int kArcSteps = 96;
+                constexpr int kCapSteps = 32;
                 std::vector<POINT> pts;
                 pts.reserve(static_cast<size_t>((kArcSteps + 1) * 2 + (kCapSteps + 1) * 2));
                 const double rOut = arcR + halfW;
@@ -491,7 +497,7 @@ namespace winrings
                 const double cy = card.boundsDip.top + card.boundsDip.height * 0.5;
                 const double hw = card.boundsDip.width * 0.5 * card.currentScale;
                 const double hh = card.boundsDip.height * 0.5 * card.currentScale;
-                addRoundRect(cx - hw, cy - hh, cx + hw, cy + hh, 8.0);
+                addRoundRect(cx - hw, cy - hh, cx + hw, cy + hh, m_submenuIsTitleColumn ? 8.0 : 10.0);
             }
         }
 
@@ -763,6 +769,20 @@ namespace winrings
         }
 
         m_dwriteFactory->CreateTextFormat(L"Segoe UI Variable Text", nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            11.5f, L"en-us", m_pipTitleFormat.ReleaseAndGetAddressOf());
+        if (m_pipTitleFormat)
+        {
+            m_pipTitleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            m_pipTitleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+            Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
+            m_dwriteFactory->CreateEllipsisTrimmingSign(m_pipTitleFormat.Get(), ellipsis.GetAddressOf());
+            m_pipTitleFormat->SetTrimming(&trim, ellipsis.Get());
+            m_pipTitleFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+
+        m_dwriteFactory->CreateTextFormat(L"Segoe UI Variable Text", nullptr,
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             13.0f, L"en-us", m_searchFormat.ReleaseAndGetAddressOf());
         if (m_searchFormat)
@@ -798,6 +818,23 @@ namespace winrings
     void RingOverlay::ReleaseGraphicsDevices()
     {
         m_d2dBitmapCache.clear();
+        m_outerOutlineBrush.Reset();
+        m_outerOutlineBitmap.Reset();
+        m_innerOutlineBrush.Reset();
+        m_innerOutlineBitmap.Reset();
+        m_outerBridgeBrush.Reset();
+        m_outerBridgeBitmap.Reset();
+        m_innerBridgeBrush.Reset();
+        m_innerBridgeBitmap.Reset();
+        m_arcOutlineBrush.Reset();
+        m_arcOutlineBitmap.Reset();
+        m_arcBridgeBrush.Reset();
+        m_arcBridgeBitmap.Reset();
+        m_outerOutlineHash = 0;
+        m_innerOutlineHash = 0;
+        m_outerBridgeHash = 0;
+        m_innerBridgeHash = 0;
+        m_arcOutlineHash = 0;
         m_noiseBrush.Reset();
         m_noiseBitmap.Reset();
         if (m_d2dContext)
@@ -813,6 +850,7 @@ namespace winrings
         m_activeBackend = ActiveBackdropBackend::None;
         m_glyphFormat.Reset();
         m_searchFormat.Reset();
+        m_pipTitleFormat.Reset();
         m_smallFormat.Reset();
         m_titleFormat.Reset();
         m_dwriteFactory.Reset();
@@ -993,65 +1031,142 @@ namespace winrings
         UpdateOverlayHitRegion();
     }
 
+    void RingOverlay::LockOpen() noexcept
+    {
+        m_isLockedOpen = true;
+        UpdateOverlayHitRegion();
+    }
+
+    void RingOverlay::SyncOverlayClickThrough(const POINT* /*screenPt*/) noexcept
+    {
+        // On Windows 10/11, DirectComposition (WS_EX_NOREDIRECTIONBITMAP) windows rely on exact
+        // SetWindowRgn clipping (empty 0x0 HRGN when closed, tight hollow annulus + visible pills/cards
+        // when open) rather than toggling WS_EX_TRANSPARENT, which can remain stuck click-through.
+    }
+
     void RingOverlay::UpdateOverlayHitRegion() noexcept
     {
         if (!m_hwnd)
             return;
+
         if (!ShouldClipOverlayToActiveRegion(m_isOpen, IsDragOrReorderActive()))
         {
-            if (m_overlayRegionClipped)
+            // Closed: apply an empty 0x0 region + WS_EX_TRANSPARENT so m_hwnd can NEVER intercept a click
+            // on any Windows build, even if something accidentally unhid it.
+            if (!m_overlayRegionClipped || m_lastOverlayRegionHash != 1ULL)
             {
-                SetWindowRgn(m_hwnd, nullptr, TRUE);
-                m_overlayRegionClipped = false;
-                m_lastOverlayRegionHash = 0;
+                if (HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0))
+                {
+                    if (SetWindowRgn(m_hwnd, emptyRgn, TRUE))
+                    {
+                        m_overlayRegionClipped = true;
+                        m_lastOverlayRegionHash = 1ULL;
+                    }
+                    else
+                    {
+                        DeleteObject(emptyRgn);
+                    }
+                }
             }
+            SyncOverlayClickThrough();
             return;
         }
 
         const RingGeometry geom = ActiveGeometry();
-        const double hitRadiusDip = ComputePreviewOverlayHitRadiusDip(geom.outerRadius, kCenterDip);
+        const double outerHitDip = ComputePreviewOverlayHitRadiusDip(geom.outerRadius, kCenterDip);
+        const double holeHitDip = (std::max)(0.0, geom.holeRadius - 2.0);
         const double scale = (std::max)(0.5, m_dpiScale);
+        const bool hasArcTrack = (m_expandedSlotIndex >= 0 || m_searchArcActive) &&
+            !m_submenuCards.empty() && m_submenuHasArcTrack && !m_submenuArcLayout.rects.empty();
+
+        const bool solidDragDisk = ShouldOverlayHitRegionCoverDragDisk(m_dragActive, m_reorderActive);
 
         uint64_t h = 0x517CC1B727220A95ULL;
         h = HashMix(h, static_cast<uint64_t>(std::llround(scale * 100.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(hitRadiusDip * 4.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuBoundsDip.left * 2.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuBoundsDip.top * 2.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuBoundsDip.width * 2.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuBoundsDip.height * 2.0)));
-        for (const auto& cardRect : m_submenuCardRects)
+        h = HashMix(h, static_cast<uint64_t>(std::llround(outerHitDip * 4.0)));
+        h = HashMix(h, static_cast<uint64_t>(std::llround(holeHitDip * 4.0)));
+        h = HashMix(h, m_dragActive ? 1ULL : 0ULL);
+        h = HashMix(h, m_reorderActive ? 1ULL : 0ULL);
+        h = HashMix(h, m_lastHasCenterPill ? 1ULL : 0ULL);
+        if (m_lastHasCenterPill)
         {
-            h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.left * 2.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.top * 2.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.width * 2.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.height * 2.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastCenterPillRectDip.left * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastCenterPillRectDip.top * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastCenterPillRectDip.right * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastCenterPillRectDip.bottom * 2.0f)));
         }
+        h = HashMix(h, m_lastHasSearchPill ? 1ULL : 0ULL);
+        if (m_lastHasSearchPill)
+        {
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastSearchPillRectDip.left * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastSearchPillRectDip.top * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastSearchPillRectDip.right * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastSearchPillRectDip.bottom * 2.0f)));
+        }
+        h = HashMix(h, hasArcTrack ? 1ULL : 0ULL);
+        if (hasArcTrack)
+        {
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.arcRadius * 4.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.startAngleRad * 1000.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.endAngleRad * 1000.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.trackWidthDip * 4.0)));
+        }
+        else
+        {
+            for (const auto& cardRect : m_submenuCardRects)
+            {
+                h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.left * 2.0)));
+                h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.top * 2.0)));
+                h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.width * 2.0)));
+                h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.height * 2.0)));
+            }
+        }
+        if (h == 0ULL || h == 1ULL)
+            h = 2ULL;
 
         if (m_overlayRegionClipped && h == m_lastOverlayRegionHash)
+        {
+            SyncOverlayClickThrough();
             return;
+        }
 
         const double cxPx = kCenterDip * scale;
         const double cyPx = kCenterDip * scale;
-        const double rPx = hitRadiusDip * scale;
+        const double activeOuterDip = m_reorderActive
+            ? (std::min)(kCenterDip, geom.outerRadius + 24.0 + geom.iconSize * 0.72 + 12.0)
+            : (m_dragActive ? (geom.outerRadius + 4.0) : outerHitDip);
+        const double outerPx = activeOuterDip * scale;
         HRGN combined = CreateEllipticRgn(
-            static_cast<int>(std::lround(cxPx - rPx)),
-            static_cast<int>(std::lround(cyPx - rPx)),
-            static_cast<int>(std::lround(cxPx + rPx)) + 1,
-            static_cast<int>(std::lround(cyPx + rPx)) + 1);
+            static_cast<int>(std::lround(cxPx - outerPx)),
+            static_cast<int>(std::lround(cyPx - outerPx)),
+            static_cast<int>(std::lround(cxPx + outerPx)) + 1,
+            static_cast<int>(std::lround(cyPx + outerPx)) + 1);
         if (!combined)
             return;
 
-        auto unionExpandedRect = [&](const RectD& rcDip) {
-            if (rcDip.width <= 1.0 || rcDip.height <= 1.0)
+        // Punch out the transparent center hole unless actively dragging a file onto the ring
+        // or actively drag-reordering a ring slot icon (so the floating icon is never sliced in half).
+        if (!solidDragDisk && holeHitDip > 4.0)
+        {
+            const double holePx = holeHitDip * scale;
+            if (HRGN innerHole = CreateEllipticRgn(
+                static_cast<int>(std::lround(cxPx - holePx)),
+                static_cast<int>(std::lround(cyPx - holePx)),
+                static_cast<int>(std::lround(cxPx + holePx)) + 1,
+                static_cast<int>(std::lround(cyPx + holePx)) + 1))
+            {
+                CombineRgn(combined, combined, innerHole, RGN_DIFF);
+                DeleteObject(innerHole);
+            }
+        }
+
+        auto unionTightRect = [&](double lDip, double tDip, double rDip, double bDip, double padDip) {
+            if (rDip <= lDip + 1.0 || bDip <= tDip + 1.0)
                 return;
-            const double lDip = (std::max)(0.0, rcDip.left - 24.0);
-            const double tDip = (std::max)(0.0, rcDip.top - 24.0);
-            const double rDip = (std::min)(kOverlayDip, rcDip.left + rcDip.width + 24.0);
-            const double bDip = (std::min)(kOverlayDip, rcDip.top + rcDip.height + 24.0);
-            const int l = static_cast<int>(std::lround(lDip * scale));
-            const int t = static_cast<int>(std::lround(tDip * scale));
-            const int r = static_cast<int>(std::lround(rDip * scale)) + 1;
-            const int b = static_cast<int>(std::lround(bDip * scale)) + 1;
+            const int l = static_cast<int>(std::lround((std::max)(0.0, lDip - padDip) * scale));
+            const int t = static_cast<int>(std::lround((std::max)(0.0, tDip - padDip) * scale));
+            const int r = static_cast<int>(std::lround((std::min)(kOverlayDip, rDip + padDip) * scale)) + 1;
+            const int b = static_cast<int>(std::lround((std::min)(kOverlayDip, bDip + padDip) * scale)) + 1;
             if (r > l && b > t)
             {
                 if (HRGN rr = CreateRectRgn(l, t, r, b))
@@ -1062,9 +1177,91 @@ namespace winrings
             }
         };
 
-        unionExpandedRect(m_submenuBoundsDip);
-        for (const auto& cardRect : m_submenuCardRects)
-            unionExpandedRect(cardRect);
+        if (m_lastHasCenterPill)
+            unionTightRect(m_lastCenterPillRectDip.left, m_lastCenterPillRectDip.top,
+                m_lastCenterPillRectDip.right, m_lastCenterPillRectDip.bottom, 1.5);
+        if (m_lastHasSearchPill)
+            unionTightRect(m_lastSearchPillRectDip.left, m_lastSearchPillRectDip.top,
+                m_lastSearchPillRectDip.right, m_lastSearchPillRectDip.bottom, 1.5);
+
+        if (hasArcTrack && m_submenuArcLayout.trackWidthDip > 2.0)
+        {
+            const double arcR = m_submenuArcLayout.arcRadius * scale;
+            const double halfW = (m_submenuArcLayout.trackWidthDip * 0.5 + 2.0) * scale;
+            const double a0 = m_submenuArcLayout.startAngleRad;
+            const double a1 = m_submenuArcLayout.endAngleRad;
+            if (std::abs(a1 - a0) < 0.01)
+            {
+                const double ex = cxPx + arcR * std::cos(a0);
+                const double ey = cyPx + arcR * std::sin(a0);
+                if (HRGN cap = CreateEllipticRgn(
+                    static_cast<int>(std::lround(ex - halfW)),
+                    static_cast<int>(std::lround(ey - halfW)),
+                    static_cast<int>(std::lround(ex + halfW)) + 1,
+                    static_cast<int>(std::lround(ey + halfW)) + 1))
+                {
+                    CombineRgn(combined, combined, cap, RGN_OR);
+                    DeleteObject(cap);
+                }
+            }
+            else
+            {
+                constexpr int kArcSteps = 72;
+                constexpr int kCapSteps = 24;
+                std::vector<POINT> pts;
+                pts.reserve(static_cast<size_t>((kArcSteps + 1) * 2 + (kCapSteps + 1) * 2));
+                const double rOut = arcR + halfW;
+                const double rIn = (std::max)(1.0, arcR - halfW);
+                const double dir = (a1 >= a0) ? 1.0 : -1.0;
+
+                for (int i = 0; i <= kArcSteps; ++i)
+                {
+                    const double ang = a0 + (a1 - a0) * (static_cast<double>(i) / kArcSteps);
+                    pts.push_back(POINT{
+                        static_cast<LONG>(std::lround(cxPx + rOut * std::cos(ang))),
+                        static_cast<LONG>(std::lround(cyPx + rOut * std::sin(ang)))
+                    });
+                }
+                const double c1x = cxPx + arcR * std::cos(a1);
+                const double c1y = cyPx + arcR * std::sin(a1);
+                for (int i = 1; i < kCapSteps; ++i)
+                {
+                    const double ang = a1 + dir * kPi * (static_cast<double>(i) / kCapSteps);
+                    pts.push_back(POINT{
+                        static_cast<LONG>(std::lround(c1x + halfW * std::cos(ang))),
+                        static_cast<LONG>(std::lround(c1y + halfW * std::sin(ang)))
+                    });
+                }
+                for (int i = kArcSteps; i >= 0; --i)
+                {
+                    const double ang = a0 + (a1 - a0) * (static_cast<double>(i) / kArcSteps);
+                    pts.push_back(POINT{
+                        static_cast<LONG>(std::lround(cxPx + rIn * std::cos(ang))),
+                        static_cast<LONG>(std::lround(cyPx + rIn * std::sin(ang)))
+                    });
+                }
+                const double c0x = cxPx + arcR * std::cos(a0);
+                const double c0y = cyPx + arcR * std::sin(a0);
+                for (int i = 1; i < kCapSteps; ++i)
+                {
+                    const double ang = a0 + dir * kPi + dir * kPi * (static_cast<double>(i) / kCapSteps);
+                    pts.push_back(POINT{
+                        static_cast<LONG>(std::lround(c0x + halfW * std::cos(ang))),
+                        static_cast<LONG>(std::lround(c0y + halfW * std::sin(ang)))
+                    });
+                }
+                if (HRGN arcRgn = CreatePolygonRgn(pts.data(), static_cast<int>(pts.size()), WINDING))
+                {
+                    CombineRgn(combined, combined, arcRgn, RGN_OR);
+                    DeleteObject(arcRgn);
+                }
+            }
+        }
+        else
+        {
+            for (const auto& cardRect : m_submenuCardRects)
+                unionTightRect(cardRect.left, cardRect.top, cardRect.Right(), cardRect.Bottom(), 3.0);
+        }
 
         if (SetWindowRgn(m_hwnd, combined, TRUE))
         {
@@ -1075,6 +1272,7 @@ namespace winrings
         {
             DeleteObject(combined);
         }
+        SyncOverlayClickThrough();
     }
 
     void RingOverlay::RepositionTo(int physicalX, int physicalY)
@@ -1082,10 +1280,22 @@ namespace winrings
         if (!m_isOpen || !m_hwnd)
             return;
         const double prevDpi = m_dpiScale;
+        const PointD prevCenter = m_centerScreenPhysical;
         UpdateDpiAndPosition(physicalX, physicalY);
+        const bool moved =
+            std::abs(m_centerScreenPhysical.x - prevCenter.x) > 0.5 ||
+            std::abs(m_centerScreenPhysical.y - prevCenter.y) > 0.5;
+        const bool bgChanged = moved && RefreshOutlineBackgroundSamples(false);
+        if (moved)
+            SyncOverlayClickThrough();
         if (std::abs(m_dpiScale - prevDpi) > 0.01)
         {
+            RefreshOutlineBackgroundSamples(true);
             UpdateOverlayHitRegion();
+            Render();
+        }
+        else if (bgChanged)
+        {
             Render();
         }
         else if (m_wcaBackdropHwnd && m_wcaBackdropActive)
@@ -1099,25 +1309,31 @@ namespace winrings
         if (!m_isOpen || !m_hwnd)
             return false;
         const RingGeometry geom = ActiveGeometry();
-        const double dx = (screenPt.x - m_centerScreenPhysical.x) / m_dpiScale;
-        const double dy = (screenPt.y - m_centerScreenPhysical.y) / m_dpiScale;
-        const double dist = std::hypot(dx, dy);
-        if (dist <= geom.outerRadius + 16.0)
-            return true;
-        if (!m_submenuCardRects.empty())
-        {
-            const PointD local{ kCenterDip + dx, kCenterDip + dy };
-            for (const auto& cardRect : m_submenuCardRects)
-            {
-                const RectD expanded{
-                    cardRect.left - 18.0, cardRect.top - 18.0,
-                    cardRect.width + 36.0, cardRect.height + 36.0
-                };
-                if (expanded.Contains(local))
-                    return true;
-            }
-        }
-        return false;
+        const double scale = (std::max)(0.5, m_dpiScale);
+        const double dx = (screenPt.x - m_centerScreenPhysical.x) / scale;
+        const double dy = (screenPt.y - m_centerScreenPhysical.y) / scale;
+        const RectD centerPill{
+            m_lastCenterPillRectDip.left,
+            m_lastCenterPillRectDip.top,
+            m_lastCenterPillRectDip.right - m_lastCenterPillRectDip.left,
+            m_lastCenterPillRectDip.bottom - m_lastCenterPillRectDip.top
+        };
+        const RectD searchPill{
+            m_lastSearchPillRectDip.left,
+            m_lastSearchPillRectDip.top,
+            m_lastSearchPillRectDip.right - m_lastSearchPillRectDip.left,
+            m_lastSearchPillRectDip.bottom - m_lastSearchPillRectDip.top
+        };
+        const bool hasArcTrack = (m_expandedSlotIndex >= 0 || m_searchArcActive) &&
+            !m_submenuCards.empty() && m_submenuHasArcTrack && !m_submenuArcLayout.rects.empty();
+        return IsPointStrictlyOnRingSurface(
+            dx, dy, kCenterDip, kCenterDip,
+            geom.outerRadius, geom.holeRadius,
+            m_dragActive,
+            m_lastHasCenterPill, centerPill,
+            m_lastHasSearchPill, searchPill,
+            hasArcTrack, m_submenuArcLayout,
+            m_submenuCardRects);
     }
 
     void RingOverlay::EnsureNoiseBrush()
@@ -1137,6 +1353,496 @@ namespace winrings
         D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
             D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
         m_d2dContext->CreateBitmapBrush(m_noiseBitmap.Get(), bbp, m_noiseBrush.ReleaseAndGetAddressOf());
+    }
+
+    void RingOverlay::ReleaseOutlineCaptureResources() noexcept
+    {
+        if (m_bgSampleDc && m_bgSampleOldBmp)
+            SelectObject(m_bgSampleDc, m_bgSampleOldBmp);
+        if (m_bgSampleDib)
+        {
+            DeleteObject(m_bgSampleDib);
+            m_bgSampleDib = nullptr;
+        }
+        if (m_bgSampleDc)
+        {
+            DeleteDC(m_bgSampleDc);
+            m_bgSampleDc = nullptr;
+        }
+        m_bgSampleOldBmp = nullptr;
+        m_bgSampleBits = nullptr;
+        m_bgSampleWidthPx = 0;
+        m_bgSampleHeightPx = 0;
+    }
+
+    bool RingOverlay::EnsureOutlineCaptureSurface(int widthPx, int heightPx) noexcept
+    {
+        widthPx = (std::max)(1, widthPx);
+        heightPx = (std::max)(1, heightPx);
+        if (m_bgSampleDc && m_bgSampleDib && m_bgSampleBits &&
+            m_bgSampleWidthPx == widthPx && m_bgSampleHeightPx == heightPx)
+        {
+            return true;
+        }
+
+        ReleaseOutlineCaptureResources();
+
+        m_bgSampleDc = CreateCompatibleDC(nullptr);
+        if (!m_bgSampleDc)
+            return false;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = widthPx;
+        bmi.bmiHeader.biHeight = -heightPx; // top-down BGRA
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        m_bgSampleDib = CreateDIBSection(m_bgSampleDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!m_bgSampleDib || !bits)
+        {
+            ReleaseOutlineCaptureResources();
+            return false;
+        }
+
+        m_bgSampleOldBmp = static_cast<HBITMAP>(SelectObject(m_bgSampleDc, m_bgSampleDib));
+        m_bgSampleBits = static_cast<uint32_t*>(bits);
+        m_bgSampleWidthPx = widthPx;
+        m_bgSampleHeightPx = heightPx;
+        return true;
+    }
+
+    bool RingOverlay::EnsureOutlineBitmapBrushes()
+    {
+        if (!m_d2dContext)
+            return false;
+
+        auto ensurePair = [&](Microsoft::WRL::ComPtr<ID2D1Bitmap1>& bmp, Microsoft::WRL::ComPtr<ID2D1BitmapBrush>& br) -> bool {
+            if (bmp && br)
+                return true;
+            bmp.Reset();
+            br.Reset();
+
+            D2D1_BITMAP_PROPERTIES1 bp{};
+            bp.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+            bp.dpiX = 96.0f;
+            bp.dpiY = 96.0f;
+            if (FAILED(m_d2dContext->CreateBitmap(
+                D2D1::SizeU(kOutlineTextureSize, kOutlineTextureSize), nullptr, 0, &bp, bmp.ReleaseAndGetAddressOf())) || !bmp)
+            {
+                return false;
+            }
+
+            const D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
+                D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            if (FAILED(m_d2dContext->CreateBitmapBrush(bmp.Get(), bbp, br.ReleaseAndGetAddressOf())) || !br)
+            {
+                bmp.Reset();
+                return false;
+            }
+            return true;
+        };
+
+        return ensurePair(m_outerOutlineBitmap, m_outerOutlineBrush) &&
+            ensurePair(m_innerOutlineBitmap, m_innerOutlineBrush) &&
+            ensurePair(m_outerBridgeBitmap, m_outerBridgeBrush) &&
+            ensurePair(m_innerBridgeBitmap, m_innerBridgeBrush);
+    }
+
+    bool RingOverlay::EnsureArcOutlineBitmapBrushes()
+    {
+        if (!m_d2dContext)
+            return false;
+
+        auto ensurePair = [&](Microsoft::WRL::ComPtr<ID2D1Bitmap1>& bmp, Microsoft::WRL::ComPtr<ID2D1BitmapBrush>& br) -> bool {
+            if (bmp && br)
+                return true;
+            bmp.Reset();
+            br.Reset();
+
+            D2D1_BITMAP_PROPERTIES1 bp{};
+            bp.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+            bp.dpiX = 96.0f;
+            bp.dpiY = 96.0f;
+            if (FAILED(m_d2dContext->CreateBitmap(
+                D2D1::SizeU(kArcOutlineTexSize, kArcOutlineTexSize), nullptr, 0, &bp, bmp.ReleaseAndGetAddressOf())) || !bmp)
+            {
+                return false;
+            }
+
+            const D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
+                D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            if (FAILED(m_d2dContext->CreateBitmapBrush(bmp.Get(), bbp, br.ReleaseAndGetAddressOf())) || !br)
+            {
+                bmp.Reset();
+                return false;
+            }
+            return true;
+        };
+
+        return ensurePair(m_arcOutlineBitmap, m_arcOutlineBrush) &&
+            ensurePair(m_arcBridgeBitmap, m_arcBridgeBrush);
+    }
+
+    bool RingOverlay::UpdateOutlineBrushTexture(
+        ID2D1Bitmap1* bmp, const std::vector<OutlineRgb>& samples, OutlineRgb ringTint)
+    {
+        if (!bmp || samples.empty())
+            return false;
+
+        std::vector<OutlineBgra> blended(samples.size());
+        for (size_t i = 0; i < samples.size(); ++i)
+            blended[i] = BlendOutlineColorWithBackground(samples[i], ringTint);
+
+        FillPolarOutlineTextureBgra(blended, kOutlineTextureSize, m_outlineTexScratch);
+        if (m_outlineTexScratch.size() != static_cast<size_t>(kOutlineTextureSize) * kOutlineTextureSize * 4u)
+            return false;
+
+        return SUCCEEDED(bmp->CopyFromMemory(
+            nullptr, m_outlineTexScratch.data(), static_cast<UINT32>(kOutlineTextureSize) * 4u));
+    }
+
+    bool RingOverlay::UpdateBridgeBrushTexture(
+        ID2D1Bitmap1* bmp, const std::vector<OutlineRgb>& samples, OutlineRgb ringTint, float tintAlpha)
+    {
+        if (!bmp || samples.empty())
+            return false;
+
+        std::vector<OutlineBgra> blended(samples.size());
+        for (size_t i = 0; i < samples.size(); ++i)
+            blended[i] = BlendEdgeBridgeWithBackground(samples[i], ringTint, tintAlpha);
+
+        FillPolarOutlineTextureBgra(blended, kOutlineTextureSize, m_outlineTexScratch);
+        if (m_outlineTexScratch.size() != static_cast<size_t>(kOutlineTextureSize) * kOutlineTextureSize * 4u)
+            return false;
+
+        return SUCCEEDED(bmp->CopyFromMemory(
+            nullptr, m_outlineTexScratch.data(), static_cast<UINT32>(kOutlineTextureSize) * 4u));
+    }
+
+    bool RingOverlay::UpdateArcBrushTextures(
+        const std::vector<OutlineRgb>& gridSamples, OutlineRgb ringTint, float tintAlpha)
+    {
+        const size_t expected = static_cast<size_t>(kArcOutlineTexSize) * kArcOutlineTexSize;
+        if (gridSamples.size() != expected || !EnsureArcOutlineBitmapBrushes())
+            return false;
+
+        m_outlineTexScratch.resize(expected * 4u);
+        for (size_t i = 0; i < expected; ++i)
+        {
+            const OutlineBgra c = BlendOutlineColorWithBackground(gridSamples[i], ringTint);
+            m_outlineTexScratch[i * 4u + 0] = c.b;
+            m_outlineTexScratch[i * 4u + 1] = c.g;
+            m_outlineTexScratch[i * 4u + 2] = c.r;
+            m_outlineTexScratch[i * 4u + 3] = c.a;
+        }
+        const bool okOut = SUCCEEDED(m_arcOutlineBitmap->CopyFromMemory(
+            nullptr, m_outlineTexScratch.data(), static_cast<UINT32>(kArcOutlineTexSize) * 4u));
+
+        for (size_t i = 0; i < expected; ++i)
+        {
+            const OutlineBgra c = BlendEdgeBridgeWithBackground(gridSamples[i], ringTint, tintAlpha);
+            m_outlineTexScratch[i * 4u + 0] = c.b;
+            m_outlineTexScratch[i * 4u + 1] = c.g;
+            m_outlineTexScratch[i * 4u + 2] = c.r;
+            m_outlineTexScratch[i * 4u + 3] = c.a;
+        }
+        const bool okBr = SUCCEEDED(m_arcBridgeBitmap->CopyFromMemory(
+            nullptr, m_outlineTexScratch.data(), static_cast<UINT32>(kArcOutlineTexSize) * 4u));
+
+        return okOut && okBr;
+    }
+
+    bool RingOverlay::RefreshOutlineBackgroundSamples(bool force, const ThemeColors* overrideTc)
+    {
+        if (!m_isOpen || !m_hwnd)
+            return false;
+
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        if (!force && !ShouldRefreshOutlineSamples(now.QuadPart, m_lastBgSampleQpc, m_qpcFreq, kOutlineRefreshThresholdMs))
+            return false;
+        m_lastBgSampleQpc = now.QuadPart;
+
+        const RingGeometry geom = ActiveGeometry();
+        const float dpiScale = static_cast<float>((std::max)(0.5, m_dpiScale));
+        const double easedOpen = EaseOutCubic(m_openProgress);
+        const float openScale = static_cast<float>(0.86 + 0.14 * easedOpen);
+        const float effScale = dpiScale * openScale;
+        const float outerR = static_cast<float>(geom.outerRadius);
+        const float holeR = static_cast<float>(geom.holeRadius);
+        const OutlineSampleRadiiPx radii = ComputeOutlineSampleRadiiPx(outerR, holeR, dpiScale, openScale);
+
+        double cxScreenPx = m_centerScreenPhysical.x;
+        double cyScreenPx = m_centerScreenPhysical.y;
+        RECT winRc{};
+        if (GetWindowRect(m_hwnd, &winRc))
+        {
+            cxScreenPx = static_cast<double>(winRc.left) + kCenterDip * static_cast<double>(dpiScale);
+            cyScreenPx = static_cast<double>(winRc.top) + kCenterDip * static_cast<double>(dpiScale);
+        }
+
+        const bool hasArcTrack = (m_expandedSlotIndex >= 0 || m_searchArcActive) &&
+            !m_submenuCards.empty() && m_submenuHasArcTrack && !m_submenuArcLayout.rects.empty();
+        D2D1_RECT_F arcBoxDip{};
+        double captureHalfPx = std::ceil(radii.outerSampleRadiusPx) + 4.0;
+        if (hasArcTrack)
+        {
+            const RectD unionCards = ComputeUnionBounds(m_submenuArcLayout.rects);
+            const float padDip = static_cast<float>((std::max)(8.0, (m_submenuArcLayout.trackWidthDip - 40.0) * 0.5 + 8.0));
+            arcBoxDip = D2D1::RectF(
+                static_cast<float>(unionCards.left) - padDip,
+                static_cast<float>(unionCards.top) - padDip,
+                static_cast<float>(unionCards.Right()) + padDip,
+                static_cast<float>(unionCards.Bottom()) + padDip);
+            const double arcOuterSamplePx =
+                (m_submenuArcLayout.arcRadius + m_submenuArcLayout.trackWidthDip * 0.5) * static_cast<double>(effScale) +
+                static_cast<double>(kOutlineSampleOffsetPx) + 6.0;
+            captureHalfPx = (std::max)(captureHalfPx, std::ceil(arcOuterSamplePx));
+        }
+
+        const int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vWidth <= 0 || vHeight <= 0)
+            return false;
+        const int vRight = vLeft + vWidth;
+        const int vBottom = vTop + vHeight;
+
+        const int capHalf = static_cast<int>(captureHalfPx);
+        const int reqLeft = static_cast<int>(std::floor(cxScreenPx)) - capHalf;
+        const int reqTop = static_cast<int>(std::floor(cyScreenPx)) - capHalf;
+        const int reqRight = static_cast<int>(std::ceil(cxScreenPx)) + capHalf + 1;
+        const int reqBottom = static_cast<int>(std::ceil(cyScreenPx)) + capHalf + 1;
+
+        const int srcLeft = (std::max)(vLeft, reqLeft);
+        const int srcTop = (std::max)(vTop, reqTop);
+        const int srcRight = (std::min)(vRight, reqRight);
+        const int srcBottom = (std::min)(vBottom, reqBottom);
+        const int capW = srcRight - srcLeft;
+        const int capH = srcBottom - srcTop;
+        if (capW <= 0 || capH <= 0)
+            return false;
+
+        HDC screenDc = GetDC(nullptr);
+        if (!screenDc)
+            return false;
+
+        const bool captured = EnsureOutlineCaptureSurface(capW, capH) &&
+            (BitBlt(m_bgSampleDc, 0, 0, capW, capH, screenDc, srcLeft, srcTop, SRCCOPY) != FALSE);
+        ReleaseDC(nullptr, screenDc);
+        if (!captured || !m_bgSampleBits)
+            return false;
+
+        auto readPixelRgb = [&](double screenX, double screenY) noexcept -> OutlineRgb {
+            const int px = (std::clamp)(static_cast<int>(std::lround(screenX)) - srcLeft, 0, capW - 1);
+            const int py = (std::clamp)(static_cast<int>(std::lround(screenY)) - srcTop, 0, capH - 1);
+            const uint32_t bgra = m_bgSampleBits[static_cast<size_t>(py) * static_cast<size_t>(capW) + static_cast<size_t>(px)];
+            return OutlineRgb{
+                static_cast<float>((bgra >> 16) & 0xFFu) / 255.0f,
+                static_cast<float>((bgra >> 8) & 0xFFu) / 255.0f,
+                static_cast<float>(bgra & 0xFFu) / 255.0f
+            };
+        };
+
+        const bool overlayVisible = IsWindowVisible(m_hwnd) != FALSE;
+        auto pointHitsOverlayPill = [&](double dxPx, double dyPx) noexcept -> bool {
+            if (!overlayVisible || effScale <= 0.01f)
+                return false;
+            const float dipX = static_cast<float>(kCenterDip + dxPx / static_cast<double>(effScale));
+            const float dipY = static_cast<float>(kCenterDip + dyPx / static_cast<double>(effScale));
+            constexpr float kPadDip = 2.5f;
+            if (m_lastHasCenterPill &&
+                dipX >= m_lastCenterPillRectDip.left - kPadDip && dipX <= m_lastCenterPillRectDip.right + kPadDip &&
+                dipY >= m_lastCenterPillRectDip.top - kPadDip && dipY <= m_lastCenterPillRectDip.bottom + kPadDip)
+            {
+                return true;
+            }
+            if (m_lastHasSearchPill &&
+                dipX >= m_lastSearchPillRectDip.left - kPadDip && dipX <= m_lastSearchPillRectDip.right + kPadDip &&
+                dipY >= m_lastSearchPillRectDip.top - kPadDip && dipY <= m_lastSearchPillRectDip.bottom + kPadDip)
+            {
+                return true;
+            }
+            return false;
+        };
+
+        std::vector<OutlineRgb> rawOuter(static_cast<size_t>(kOutlineSampleCount));
+        std::vector<OutlineRgb> rawInner(static_cast<size_t>(kOutlineSampleCount));
+        std::vector<bool> innerValid(static_cast<size_t>(kOutlineSampleCount), true);
+
+        const double angleStep = (2.0 * kPi) / static_cast<double>(kOutlineSampleCount);
+        for (int i = 0; i < kOutlineSampleCount; ++i)
+        {
+            const double ang = static_cast<double>(i) * angleStep;
+            const double ca = std::cos(ang);
+            const double sa = std::sin(ang);
+
+            rawOuter[static_cast<size_t>(i)] = readPixelRgb(
+                cxScreenPx + ca * static_cast<double>(radii.outerSampleRadiusPx),
+                cyScreenPx + sa * static_cast<double>(radii.outerSampleRadiusPx));
+
+            const double idxPx = ca * static_cast<double>(radii.innerSampleRadiusPx);
+            const double idyPx = sa * static_cast<double>(radii.innerSampleRadiusPx);
+            if (pointHitsOverlayPill(idxPx, idyPx))
+            {
+                innerValid[static_cast<size_t>(i)] = false;
+            }
+            else
+            {
+                rawInner[static_cast<size_t>(i)] = readPixelRgb(cxScreenPx + idxPx, cyScreenPx + idyPx);
+            }
+        }
+
+        FillMaskedCircularSamples(rawInner, innerValid);
+        std::vector<OutlineRgb> smoothOuter = SmoothCircularOutlineSamples(rawOuter);
+        std::vector<OutlineRgb> smoothInner = SmoothCircularOutlineSamples(rawInner);
+
+        const ThemeColors tc = overrideTc ? *overrideTc : BuildThemeColors();
+        const OutlineRgb ringTint{ tc.tintR, tc.tintG, tc.tintB };
+        const uint64_t tintAlphaKey = static_cast<uint64_t>(outline_detail::ClampFloatToByte(tc.tintAlpha));
+        const uint64_t newOuterHash = ComputePerimeterColorHash(smoothOuter, ringTint);
+        const uint64_t newInnerHash = ComputePerimeterColorHash(smoothInner, ringTint);
+        const uint64_t newOuterBridgeHash = HashMix(newOuterHash, tintAlphaKey);
+        const uint64_t newInnerBridgeHash = HashMix(newInnerHash, tintAlphaKey);
+
+        bool anyUploaded = false;
+        const bool ringUnchanged = m_hasValidBgSamples &&
+            newOuterHash == m_outerOutlineHash &&
+            newInnerHash == m_innerOutlineHash &&
+            newOuterBridgeHash == m_outerBridgeHash &&
+            newInnerBridgeHash == m_innerBridgeHash &&
+            m_outerOutlineBrush && m_innerOutlineBrush &&
+            m_outerBridgeBrush && m_innerBridgeBrush;
+
+        if (!ringUnchanged)
+        {
+            m_outerBgSamples = std::move(smoothOuter);
+            m_innerBgSamples = std::move(smoothInner);
+
+            if (EnsureOutlineBitmapBrushes())
+            {
+                if (!m_hasValidBgSamples || newOuterHash != m_outerOutlineHash)
+                {
+                    if (UpdateOutlineBrushTexture(m_outerOutlineBitmap.Get(), m_outerBgSamples, ringTint))
+                    {
+                        m_outerOutlineHash = newOuterHash;
+                        anyUploaded = true;
+                    }
+                }
+                if (!m_hasValidBgSamples || newInnerHash != m_innerOutlineHash)
+                {
+                    if (UpdateOutlineBrushTexture(m_innerOutlineBitmap.Get(), m_innerBgSamples, ringTint))
+                    {
+                        m_innerOutlineHash = newInnerHash;
+                        anyUploaded = true;
+                    }
+                }
+                if (!m_hasValidBgSamples || newOuterBridgeHash != m_outerBridgeHash)
+                {
+                    if (UpdateBridgeBrushTexture(m_outerBridgeBitmap.Get(), m_outerBgSamples, ringTint, tc.tintAlpha))
+                    {
+                        m_outerBridgeHash = newOuterBridgeHash;
+                        anyUploaded = true;
+                    }
+                }
+                if (!m_hasValidBgSamples || newInnerBridgeHash != m_innerBridgeHash)
+                {
+                    if (UpdateBridgeBrushTexture(m_innerBridgeBitmap.Get(), m_innerBgSamples, ringTint, tc.tintAlpha))
+                    {
+                        m_innerBridgeHash = newInnerBridgeHash;
+                        anyUploaded = true;
+                    }
+                }
+                m_hasValidBgSamples = true;
+            }
+        }
+
+        if (hasArcTrack)
+        {
+            const float boxW = (std::max)(1.0f, arcBoxDip.right - arcBoxDip.left);
+            const float boxH = (std::max)(1.0f, arcBoxDip.bottom - arcBoxDip.top);
+            const float arcRPx = static_cast<float>(m_submenuArcLayout.arcRadius) * effScale;
+            const float halfWPx = static_cast<float>(m_submenuArcLayout.trackWidthDip * 0.5) * effScale;
+            const float a0 = static_cast<float>(m_submenuArcLayout.startAngleRad);
+            const float a1 = static_cast<float>(m_submenuArcLayout.endAngleRad);
+            const bool isSingle = (m_submenuArcLayout.rects.size() == 1 || (a1 - a0) <= 0.001f);
+            const float singleDxPx = isSingle
+                ? static_cast<float>((m_submenuArcLayout.rects[0].left + m_submenuArcLayout.rects[0].width * 0.5) - kCenterDip) * effScale
+                : 0.0f;
+            const float singleDyPx = isSingle
+                ? static_cast<float>((m_submenuArcLayout.rects[0].top + m_submenuArcLayout.rects[0].height * 0.5) - kCenterDip) * effScale
+                : 0.0f;
+
+            constexpr size_t kGridCount = static_cast<size_t>(kArcOutlineTexSize) * kArcOutlineTexSize;
+            std::vector<OutlineRgb> rawGrid(kGridCount);
+            for (int ty = 0; ty < kArcOutlineTexSize; ++ty)
+            {
+                const float dipY = arcBoxDip.top + (static_cast<float>(ty) + 0.5f) * (boxH / static_cast<float>(kArcOutlineTexSize));
+                const float dyPx = (dipY - static_cast<float>(kCenterDip)) * effScale;
+                for (int tx = 0; tx < kArcOutlineTexSize; ++tx)
+                {
+                    const float dipX = arcBoxDip.left + (static_cast<float>(tx) + 0.5f) * (boxW / static_cast<float>(kArcOutlineTexSize));
+                    const float dxPx = (dipX - static_cast<float>(kCenterDip)) * effScale;
+                    const OutlinePoint2f sampleRel = ProjectPointOutsideCapsuleArcPx(
+                        dxPx, dyPx, arcRPx, halfWPx, a0, a1, isSingle, singleDxPx, singleDyPx);
+                    rawGrid[static_cast<size_t>(ty) * kArcOutlineTexSize + static_cast<size_t>(tx)] =
+                        readPixelRgb(cxScreenPx + sampleRel.x, cyScreenPx + sampleRel.y);
+                }
+            }
+
+            // Light 3x3 cross smoothing for silky split-edge transitions around the arc perimeter
+            std::vector<OutlineRgb> smoothGrid(kGridCount);
+            for (int ty = 0; ty < kArcOutlineTexSize; ++ty)
+            {
+                const int yPrev = (std::max)(0, ty - 1);
+                const int yNext = (std::min)(kArcOutlineTexSize - 1, ty + 1);
+                for (int tx = 0; tx < kArcOutlineTexSize; ++tx)
+                {
+                    const int xPrev = (std::max)(0, tx - 1);
+                    const int xNext = (std::min)(kArcOutlineTexSize - 1, tx + 1);
+                    const OutlineRgb& c = rawGrid[static_cast<size_t>(ty) * kArcOutlineTexSize + static_cast<size_t>(tx)];
+                    const OutlineRgb& l = rawGrid[static_cast<size_t>(ty) * kArcOutlineTexSize + static_cast<size_t>(xPrev)];
+                    const OutlineRgb& r = rawGrid[static_cast<size_t>(ty) * kArcOutlineTexSize + static_cast<size_t>(xNext)];
+                    const OutlineRgb& u = rawGrid[static_cast<size_t>(yPrev) * kArcOutlineTexSize + static_cast<size_t>(tx)];
+                    const OutlineRgb& d = rawGrid[static_cast<size_t>(yNext) * kArcOutlineTexSize + static_cast<size_t>(tx)];
+                    smoothGrid[static_cast<size_t>(ty) * kArcOutlineTexSize + static_cast<size_t>(tx)] = OutlineRgb{
+                        c.r * 0.52f + (l.r + r.r + u.r + d.r) * 0.12f,
+                        c.g * 0.52f + (l.g + r.g + u.g + d.g) * 0.12f,
+                        c.b * 0.52f + (l.b + r.b + u.b + d.b) * 0.12f
+                    };
+                }
+            }
+
+            uint64_t newArcHash = ComputePerimeterColorHash(smoothGrid, ringTint);
+            newArcHash = HashMix(newArcHash, tintAlphaKey);
+            newArcHash = HashMix(newArcHash, static_cast<uint64_t>(std::llround(arcBoxDip.left * 2.0f)));
+            newArcHash = HashMix(newArcHash, static_cast<uint64_t>(std::llround(arcBoxDip.top * 2.0f)));
+            newArcHash = HashMix(newArcHash, static_cast<uint64_t>(std::llround(arcBoxDip.right * 2.0f)));
+            newArcHash = HashMix(newArcHash, static_cast<uint64_t>(std::llround(arcBoxDip.bottom * 2.0f)));
+
+            if (!m_hasValidArcBgSamples || newArcHash != m_arcOutlineHash || !m_arcOutlineBrush || !m_arcBridgeBrush)
+            {
+                m_arcBgSamples = std::move(smoothGrid);
+                m_arcBrushRectDip = arcBoxDip;
+                if (UpdateArcBrushTextures(m_arcBgSamples, ringTint, tc.tintAlpha))
+                {
+                    m_arcOutlineHash = newArcHash;
+                    m_hasValidArcBgSamples = true;
+                    anyUploaded = true;
+                }
+            }
+        }
+        else
+        {
+            m_hasValidArcBgSamples = false;
+            m_arcOutlineHash = 0;
+        }
+
+        return anyUploaded;
     }
 
     AcrylicMaterialParams RingOverlay::BuildAcrylicMaterial() const noexcept
@@ -1211,6 +1917,16 @@ namespace winrings
             }
         }
 
+        m_lastHasCenterPill = false;
+        m_lastHasSearchPill = false;
+        m_lastBgSampleQpc = 0;
+        RefreshOutlineBackgroundSamples(true);
+        if (!m_bgSampleTimerRunning)
+        {
+            SetTimer(m_hwnd, kBgSampleTimerId, kBgSampleIntervalMs, nullptr);
+            m_bgSampleTimerRunning = true;
+        }
+
         Render();
         UpdateOverlayHitRegion();
         if (m_wcaBackdropHwnd && m_wcaBackdropActive)
@@ -1238,7 +1954,7 @@ namespace winrings
 
     void RingOverlay::Dismiss()
     {
-        if (!m_isOpen && !m_animTimerRunning)
+        if (!m_isOpen && !m_animTimerRunning && !m_bgSampleTimerRunning)
             return;
         m_isOpen = false;
         m_isLockedOpen = false;
@@ -1271,6 +1987,14 @@ namespace winrings
             KillTimer(m_hwnd, kAnimTimerId);
             m_animTimerRunning = false;
         }
+        if (m_bgSampleTimerRunning && m_hwnd)
+        {
+            KillTimer(m_hwnd, kBgSampleTimerId);
+            m_bgSampleTimerRunning = false;
+        }
+        m_lastBgSampleQpc = 0;
+        m_lastHasCenterPill = false;
+        m_lastHasSearchPill = false;
         ClearSubmenu();
         if (m_wcaBackdropHwnd && IsWindow(m_wcaBackdropHwnd))
             ShowWindow(m_wcaBackdropHwnd, SW_HIDE);
@@ -1293,13 +2017,45 @@ namespace winrings
         m_searchResultSlots.clear();
         m_expandedSlotIndex = -1;
         m_selectedSubIndex = -1;
+        m_hoveredCloseSubIndex = -1;
+        m_pressOnCloseButton = false;
         m_searchArcActive = false;
+        m_hasValidArcBgSamples = false;
+        m_arcOutlineHash = 0;
         m_submenuHasArcTrack = false;
         m_submenuArcLayout = {};
         m_submenuBoundsDip = {};
         m_submenuIsTitleColumn = false;
         if (m_isOpen)
             UpdateOverlayHitRegion();
+    }
+
+    RectD RingOverlay::ComputeWorkAreaLocalDip() const noexcept
+    {
+        const double scale = (std::max)(0.5, m_dpiScale);
+        POINT centerPt{
+            static_cast<LONG>(std::llround(m_centerScreenPhysical.x)),
+            static_cast<LONG>(std::llround(m_centerScreenPhysical.y))
+        };
+        HMONITOR mon = MonitorFromPoint(centerPt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        if (!GetMonitorInfoW(mon, &mi))
+            return RectD{ 0.0, 0.0, kOverlayDip, kOverlayDip };
+
+        RECT winRc{};
+        const double winLeftPx = (m_hwnd && GetWindowRect(m_hwnd, &winRc))
+            ? static_cast<double>(winRc.left)
+            : (m_centerScreenPhysical.x - kCenterDip * scale);
+        const double winTopPx = (m_hwnd && winRc.right > winRc.left)
+            ? static_cast<double>(winRc.top)
+            : (m_centerScreenPhysical.y - kCenterDip * scale);
+
+        return RectD{
+            (static_cast<double>(mi.rcWork.left) - winLeftPx) / scale,
+            (static_cast<double>(mi.rcWork.top) - winTopPx) / scale,
+            static_cast<double>(mi.rcWork.right - mi.rcWork.left) / scale,
+            static_cast<double>(mi.rcWork.bottom - mi.rcWork.top) / scale
+        };
     }
 
     void RingOverlay::OpenSubmenuForSlot(int slotIndex, PointD originDip)
@@ -1335,16 +2091,17 @@ namespace winrings
             else
             {
                 m_submenuIsTitleColumn = false;
-                m_submenuCardRects = ComputeWindowOuterArcRects(
-                    kCenterDip, kCenterDip, baseAngle,
-                    geom.ringRadius, geom.iconSize, m_config.thumbnailScale, count);
+                const RectD workLocalDip = ComputeWorkAreaLocalDip();
+                m_submenuCardRects = ComputePipPreviewCardRects(
+                    kCenterDip, kCenterDip, kOverlayDip, baseAngle,
+                    geom.outerRadius, m_config.thumbnailScale, count, workLocalDip);
             }
 
             m_submenuCards.reserve(m_submenuCardRects.size());
             for (size_t i = 0; i < m_submenuCardRects.size(); ++i)
             {
                 m_submenuCards.push_back(SubmenuCard{
-                    m_submenuCardRects[i], &slot.windows[i], nullptr, 1.0, 1.0
+                    m_submenuCardRects[i], &slot.windows[i], nullptr, 1.0, 1.0, false
                 });
             }
         }
@@ -1363,7 +2120,7 @@ namespace winrings
             for (size_t i = 0; i < m_submenuCardRects.size(); ++i)
             {
                 m_submenuCards.push_back(SubmenuCard{
-                    m_submenuCardRects[i], nullptr, &slot.subItems[i], 1.0, 1.0
+                    m_submenuCardRects[i], nullptr, &slot.subItems[i], 1.0, 1.0, false
                 });
             }
         }
@@ -1377,46 +2134,125 @@ namespace winrings
         m_submenuBoundsDip = ComputeUnionBounds(m_submenuCardRects);
         SyncDwmThumbnails();
         UpdateOverlayHitRegion();
+        if (m_submenuHasArcTrack && m_isOpen)
+            RefreshOutlineBackgroundSamples(true);
     }
 
     void RingOverlay::SyncDwmThumbnails()
     {
         if (!m_isOpen || m_expandedSlotIndex < 0 ||
-            m_config.windowViewMode != WindowViewMode::OuterArc)
+            m_config.windowViewMode != WindowViewMode::OuterArc ||
+            m_submenuIsTitleColumn || m_submenuHasArcTrack)
         {
             m_thumbPool.HideAll();
+            for (auto& card : m_submenuCards)
+                card.hasLiveThumb = false;
             return;
         }
 
         const ThemeColors tc = BuildThemeColors();
-        const int overlayLeftPx = static_cast<int>(std::llround(m_centerScreenPhysical.x - kCenterDip * m_dpiScale));
-        const int overlayTopPx = static_cast<int>(std::llround(m_centerScreenPhysical.y - kCenterDip * m_dpiScale));
+        const COLORREF thumbBackdrop = tc.isLightText ? RGB(22, 22, 26) : RGB(234, 236, 240);
+        const double scale = (std::max)(0.5, m_dpiScale);
+
+        RECT winRc{};
+        const int overlayLeftPx = (m_hwnd && GetWindowRect(m_hwnd, &winRc))
+            ? winRc.left
+            : static_cast<int>(std::llround(m_centerScreenPhysical.x - kCenterDip * scale));
+        const int overlayTopPx = (m_hwnd && winRc.right > winRc.left)
+            ? winRc.top
+            : static_cast<int>(std::llround(m_centerScreenPhysical.y - kCenterDip * scale));
 
         for (size_t i = 0; i < DwmThumbPool::kPoolSize; ++i)
         {
-            if (i >= m_submenuCards.size() || !m_submenuCards[i].window || m_submenuCards[i].window->isMinimized)
+            if (i >= m_submenuCards.size() || !m_submenuCards[i].window)
             {
                 m_thumbPool.HideCard(i);
                 continue;
             }
-            const auto& card = m_submenuCards[i];
-            const bool selected = (static_cast<int>(i) == m_selectedSubIndex);
-            const double scale = card.currentScale;
+
+            auto& card = m_submenuCards[i];
+            const double cardScale = card.currentScale;
             const double cx = card.boundsDip.left + card.boundsDip.width * 0.5;
             const double cy = card.boundsDip.top + card.boundsDip.height * 0.5;
-            const double wDip = (card.boundsDip.width - 12.0) * scale;
-            const double hDip = (card.boundsDip.height - 24.0) * scale;
-            const double leftDip = cx - wDip * 0.5;
-            const double topDip = cy - (card.boundsDip.height * 0.5 - 6.0) * scale;
+            const double w = card.boundsDip.width * cardScale;
+            const double h = card.boundsDip.height * cardScale;
+            const RectD scaledCard{ cx - w * 0.5, cy - h * 0.5, w, h };
 
-            const int pxLeft = overlayLeftPx + static_cast<int>(std::llround(leftDip * m_dpiScale));
-            const int pxTop = overlayTopPx + static_cast<int>(std::llround(topDip * m_dpiScale));
-            const int pxW = static_cast<int>(std::llround(wDip * m_dpiScale));
-            const int pxH = static_cast<int>(std::llround(hDip * m_dpiScale));
+            // Place the live DWM thumbnail strictly inside the inset preview viewport
+            // below the header bar so it NEVER covers the title, app icon, or top-right X button.
+            const PipCardAnatomy anatomy = ComputePipCardAnatomy(scaledCard, false);
+            const int pxLeft = overlayLeftPx + static_cast<int>(std::llround(anatomy.thumbViewportRect.left * scale));
+            const int pxTop = overlayTopPx + static_cast<int>(std::llround(anatomy.thumbViewportRect.top * scale));
+            const int pxW = (std::max)(1, static_cast<int>(std::llround(anatomy.thumbViewportRect.width * scale)));
+            const int pxH = (std::max)(1, static_cast<int>(std::llround(anatomy.thumbViewportRect.height * scale)));
+            const BYTE alpha = card.window->isMinimized ? static_cast<BYTE>(210) : static_cast<BYTE>(255);
 
-            m_thumbPool.ShowCard(i, card.window->hwnd, pxLeft, pxTop, pxW, pxH,
-                selected ? tc.accentColorRef : tc.borderColorRef, 248);
+            card.hasLiveThumb = m_thumbPool.ShowCard(
+                i, card.window->hwnd, pxLeft, pxTop, pxW, pxH, thumbBackdrop, alpha);
         }
+    }
+
+    void RingOverlay::CloseSubmenuWindowAt(int subIndex)
+    {
+        if (m_expandedSlotIndex < 0 || m_expandedSlotIndex >= static_cast<int>(m_visibleSlots.size()) ||
+            subIndex < 0 || subIndex >= static_cast<int>(m_submenuCards.size()))
+        {
+            return;
+        }
+        const WindowEntry* win = m_submenuCards[static_cast<size_t>(subIndex)].window;
+        if (!win || !win->hwnd)
+            return;
+
+        const HWND targetHwnd = win->hwnd;
+        if (IsWindow(targetHwnd))
+            PostMessageW(targetHwnd, WM_CLOSE, 0, 0);
+
+        const int slotIdx = m_expandedSlotIndex;
+        const std::wstring slotId = m_visibleSlots[static_cast<size_t>(slotIdx)].id;
+        auto removeHwndFromSlot = [&](RingSlot& s) {
+            s.windows.erase(
+                std::remove_if(s.windows.begin(), s.windows.end(),
+                    [targetHwnd](const WindowEntry& w) { return w.hwnd == targetHwnd; }),
+                s.windows.end());
+            if (s.windows.empty())
+                s.isFrontmost = false;
+        };
+
+        removeHwndFromSlot(m_visibleSlots[static_cast<size_t>(slotIdx)]);
+        for (auto& s : m_allSlots)
+        {
+            if (s.id == slotId)
+                removeHwndFromSlot(s);
+        }
+
+        const PointD savedOrigin = m_corridorOriginDip;
+        ClearSubmenu();
+
+        if (slotIdx < static_cast<int>(m_visibleSlots.size()))
+        {
+            const RingSlot& updated = m_visibleSlots[static_cast<size_t>(slotIdx)];
+            if (updated.ShowsWindowPreview(m_config.fanOutSingleWindow))
+            {
+                OpenSubmenuForSlot(slotIdx, savedOrigin);
+                Render();
+                return;
+            }
+            if (!updated.isPinned && updated.windows.empty())
+            {
+                m_visibleSlots.erase(m_visibleSlots.begin() + slotIdx);
+                if (slotIdx < static_cast<int>(m_slotScales.size()))
+                    m_slotScales.erase(m_slotScales.begin() + slotIdx);
+                if (slotIdx < static_cast<int>(m_slotSearchMatched.size()))
+                    m_slotSearchMatched.erase(m_slotSearchMatched.begin() + slotIdx);
+                m_allSlots.erase(
+                    std::remove_if(m_allSlots.begin(), m_allSlots.end(),
+                        [&slotId](const RingSlot& s) { return !s.isPinned && s.id == slotId && s.windows.empty(); }),
+                    m_allSlots.end());
+                m_selectedIndex = -1;
+            }
+        }
+        UpdateOverlayHitRegion();
+        Render();
     }
 
     int RingOverlay::HitTestSubmenu(PointD localDip) const noexcept
@@ -1434,6 +2270,7 @@ namespace winrings
 
         m_hasLastPointer = true;
         m_lastPointerPhysical = POINT{ physicalX, physicalY };
+        SyncOverlayClickThrough(&m_lastPointerPhysical);
 
         const double dx = (physicalX - m_centerScreenPhysical.x) / m_dpiScale;
         const double dy = (physicalY - m_centerScreenPhysical.y) / m_dpiScale;
@@ -1576,7 +2413,10 @@ namespace winrings
             {
                 m_selectedSubIndex = next.selectedSubIndex;
                 for (size_t i = 0; i < m_submenuCards.size(); ++i)
-                    m_submenuCards[i].targetScale = (static_cast<int>(i) == m_selectedSubIndex) ? 1.12 : 1.0;
+                {
+                    const double hoverScale = m_submenuCards[i].window ? 1.0 : 1.12;
+                    m_submenuCards[i].targetScale = (static_cast<int>(i) == m_selectedSubIndex) ? hoverScale : 1.0;
+                }
                 if (!allowHoverAnim)
                 {
                     for (auto& card : m_submenuCards)
@@ -1589,6 +2429,31 @@ namespace winrings
                 needsThumbSync = true;
                 needsRender = true;
             }
+        }
+
+        int nextCloseHover = -1;
+        if (m_selectedSubIndex >= 0 && m_selectedSubIndex < static_cast<int>(m_submenuCards.size()))
+        {
+            const auto& card = m_submenuCards[static_cast<size_t>(m_selectedSubIndex)];
+            if (card.window)
+            {
+                const double s = card.currentScale;
+                const double cx = card.boundsDip.left + card.boundsDip.width * 0.5;
+                const double cy = card.boundsDip.top + card.boundsDip.height * 0.5;
+                const RectD scaled{
+                    cx - card.boundsDip.width * 0.5 * s,
+                    cy - card.boundsDip.height * 0.5 * s,
+                    card.boundsDip.width * s,
+                    card.boundsDip.height * s
+                };
+                if (HitTestPipCloseButton(localPt, scaled, m_submenuIsTitleColumn))
+                    nextCloseHover = m_selectedSubIndex;
+            }
+        }
+        if (nextCloseHover != m_hoveredCloseSubIndex)
+        {
+            m_hoveredCloseSubIndex = nextCloseHover;
+            needsRender = true;
         }
 
         if (needsThumbSync)
@@ -1637,8 +2502,11 @@ namespace winrings
         {
             m_selectedSubIndex = StepIndex(m_selectedSubIndex, static_cast<int>(m_submenuCards.size()), wheelDelta);
             for (size_t i = 0; i < m_submenuCards.size(); ++i)
+            {
+                const double hoverScale = m_submenuCards[i].window ? 1.0 : 1.12;
                 m_submenuCards[i].currentScale = m_submenuCards[i].targetScale =
-                    (static_cast<int>(i) == m_selectedSubIndex) ? 1.12 : 1.0;
+                    (static_cast<int>(i) == m_selectedSubIndex) ? hoverScale : 1.0;
+            }
             SyncDwmThumbnails();
             Render();
             return;
@@ -1654,7 +2522,8 @@ namespace winrings
                 if (!m_submenuCards.empty())
                 {
                     m_selectedSubIndex = 0;
-                    m_submenuCards[0].currentScale = m_submenuCards[0].targetScale = 1.12;
+                    m_submenuCards[0].currentScale = m_submenuCards[0].targetScale =
+                        m_submenuCards[0].window ? 1.0 : 1.12;
                     SyncDwmThumbnails();
                 }
                 Render();
@@ -1973,6 +2842,8 @@ namespace winrings
                 });
             }
             m_submenuBoundsDip = ComputeUnionBounds(m_submenuCardRects);
+            if (m_isOpen)
+                RefreshOutlineBackgroundSamples(true);
         }
 
         if (!m_rankedMatches.empty())
@@ -2114,6 +2985,7 @@ namespace winrings
             m_springPulseScale = 1.0;
         }
 
+        RefreshOutlineBackgroundSamples(false);
         Render();
 
         if (!anyActive && m_animTimerRunning)
@@ -2188,19 +3060,21 @@ namespace winrings
         return annulus;
     }
 
-    Microsoft::WRL::ComPtr<ID2D1Geometry> RingOverlay::BuildCurvedArcGeometry(const IconArcLayout& arc) const
+    Microsoft::WRL::ComPtr<ID2D1Geometry> RingOverlay::BuildCurvedArcGeometry(
+        const IconArcLayout& arc, float radialOffsetDip) const
     {
         if (!m_d2dFactory || arc.rects.empty())
             return nullptr;
+
+        const float halfW = (std::max)(1.0f, static_cast<float>(arc.trackWidthDip * 0.5) + radialOffsetDip);
 
         if (arc.rects.size() == 1)
         {
             const float cx = static_cast<float>(arc.rects[0].left + arc.rects[0].width * 0.5);
             const float cy = static_cast<float>(arc.rects[0].top + arc.rects[0].height * 0.5);
-            const float r = static_cast<float>(arc.trackWidthDip * 0.5);
             Microsoft::WRL::ComPtr<ID2D1EllipseGeometry> eg;
             if (SUCCEEDED(m_d2dFactory->CreateEllipseGeometry(
-                D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), eg.GetAddressOf())))
+                D2D1::Ellipse(D2D1::Point2F(cx, cy), halfW, halfW), eg.GetAddressOf())))
                 return eg;
             return nullptr;
         }
@@ -2211,58 +3085,61 @@ namespace winrings
         if (span >= kTwoPi - 0.05)
             span = kTwoPi - 0.05;
 
+        // Exact analytical concentric capsule-arc (4 true circular ArcSegments, zero Widen() faceting):
+        // outer arc (rOut) -> semicircular end cap (halfW) -> inner arc (rIn) -> semicircular start cap (halfW).
         const float centerXY = static_cast<float>(kCenterDip);
-        const float r = static_cast<float>(arc.arcRadius);
-        const D2D1_POINT_2F pStart{
-            centerXY + r * static_cast<float>(std::cos(arc.startAngleRad)),
-            centerXY + r * static_cast<float>(std::sin(arc.startAngleRad))
-        };
-        const D2D1_POINT_2F pEnd{
-            centerXY + r * static_cast<float>(std::cos(arc.startAngleRad + span)),
-            centerXY + r * static_cast<float>(std::sin(arc.startAngleRad + span))
-        };
+        const float rCenter = static_cast<float>(arc.arcRadius);
+        const float rOut = rCenter + halfW;
+        const float rIn = (std::max)(1.0f, rCenter - halfW);
+        const double a0 = arc.startAngleRad;
+        const double a1 = a0 + span;
 
-        Microsoft::WRL::ComPtr<ID2D1PathGeometry> arcGeo;
-        if (FAILED(m_d2dFactory->CreatePathGeometry(arcGeo.GetAddressOf())) || !arcGeo)
+        const float c0 = static_cast<float>(std::cos(a0));
+        const float s0 = static_cast<float>(std::sin(a0));
+        const float c1 = static_cast<float>(std::cos(a1));
+        const float s1 = static_cast<float>(std::sin(a1));
+
+        const D2D1_POINT_2F pOut0{ centerXY + rOut * c0, centerXY + rOut * s0 };
+        const D2D1_POINT_2F pOut1{ centerXY + rOut * c1, centerXY + rOut * s1 };
+        const D2D1_POINT_2F pIn1{ centerXY + rIn * c1, centerXY + rIn * s1 };
+        const D2D1_POINT_2F pIn0{ centerXY + rIn * c0, centerXY + rIn * s0 };
+        const D2D1_ARC_SIZE mainArcSize = (span > kPi) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+        if (FAILED(m_d2dFactory->CreatePathGeometry(geo.GetAddressOf())) || !geo)
             return nullptr;
         Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
-        if (FAILED(arcGeo->Open(sink.GetAddressOf())) || !sink)
+        if (FAILED(geo->Open(sink.GetAddressOf())) || !sink)
             return nullptr;
-        sink->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
+
+        sink->BeginFigure(pOut0, D2D1_FIGURE_BEGIN_FILLED);
+        // 1. Outer concentric circular arc (parallel to main ring)
         sink->AddArc(D2D1::ArcSegment(
-            pEnd,
-            D2D1::SizeF(r, r),
-            0.0f,
-            D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            (span > kPi) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
-        sink->EndFigure(D2D1_FIGURE_END_OPEN);
-        sink->Close();
-
-        D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
-        Microsoft::WRL::ComPtr<ID2D1StrokeStyle> roundStyle;
-        m_d2dFactory->CreateStrokeStyle(ssp, nullptr, 0, roundStyle.GetAddressOf());
-
-        Microsoft::WRL::ComPtr<ID2D1PathGeometry> widenedGeo;
-        if (FAILED(m_d2dFactory->CreatePathGeometry(widenedGeo.GetAddressOf())) || !widenedGeo)
+            pOut1, D2D1::SizeF(rOut, rOut), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, mainArcSize));
+        // 2. Exact semicircular end cap at a1 (sweeps outward clockwise)
+        sink->AddArc(D2D1::ArcSegment(
+            pIn1, D2D1::SizeF(halfW, halfW), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        // 3. Inner concentric circular arc (parallel to main ring)
+        sink->AddArc(D2D1::ArcSegment(
+            pIn0, D2D1::SizeF(rIn, rIn), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, mainArcSize));
+        // 4. Exact semicircular start cap at a0 (sweeps outward clockwise)
+        sink->AddArc(D2D1::ArcSegment(
+            pOut0, D2D1::SizeF(halfW, halfW), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (FAILED(sink->Close()))
             return nullptr;
-        Microsoft::WRL::ComPtr<ID2D1GeometrySink> widenedSink;
-        if (FAILED(widenedGeo->Open(widenedSink.GetAddressOf())) || !widenedSink)
-            return nullptr;
-        if (SUCCEEDED(arcGeo->Widen(static_cast<float>(arc.trackWidthDip), roundStyle.Get(),
-            nullptr, 0.25f, widenedSink.Get())))
-        {
-            widenedSink->Close();
-            return widenedGeo;
-        }
-        return nullptr;
+        return geo;
     }
 
-    void RingOverlay::DrawCurvedArcTrack(ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc, bool paintFill, bool paintNoise)
+    void RingOverlay::DrawCurvedArcTrack(
+        ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc,
+        float dpiScale, bool paintFill, bool paintNoise)
     {
         if (!m_d2dContext || !arcGeo || arc.rects.empty())
             return;
+
+        const float safeDpi = (std::max)(0.5f, dpiScale);
+        const float onePx = 1.0f / safeDpi;
 
         auto mkBrush = [&](D2D1_COLOR_F col) {
             Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> b;
@@ -2277,14 +3154,92 @@ namespace winrings
         }
         if (paintNoise && m_noiseBrush && tc.noiseOpacity > 0.002f)
             m_d2dContext->FillGeometry(arcGeo, m_noiseBrush.Get());
+
+        // Sync cached arc brush textures if theme tint or glass opacity changed while arc stays open.
+        if (m_hasValidArcBgSamples && !m_arcBgSamples.empty())
+        {
+            const OutlineRgb ringTint{ tc.tintR, tc.tintG, tc.tintB };
+            const uint64_t tintAlphaKey = static_cast<uint64_t>(outline_detail::ClampFloatToByte(tc.tintAlpha));
+            uint64_t wantHash = ComputePerimeterColorHash(m_arcBgSamples, ringTint);
+            wantHash = HashMix(wantHash, tintAlphaKey);
+            wantHash = HashMix(wantHash, static_cast<uint64_t>(std::llround(m_arcBrushRectDip.left * 2.0f)));
+            wantHash = HashMix(wantHash, static_cast<uint64_t>(std::llround(m_arcBrushRectDip.top * 2.0f)));
+            wantHash = HashMix(wantHash, static_cast<uint64_t>(std::llround(m_arcBrushRectDip.right * 2.0f)));
+            wantHash = HashMix(wantHash, static_cast<uint64_t>(std::llround(m_arcBrushRectDip.bottom * 2.0f)));
+            if (wantHash != m_arcOutlineHash || !m_arcOutlineBrush || !m_arcBridgeBrush)
+            {
+                if (UpdateArcBrushTextures(m_arcBgSamples, ringTint, tc.tintAlpha))
+                    m_arcOutlineHash = wantHash;
+            }
+        }
+
+        const bool hasArcBrushes = m_hasValidArcBgSamples && m_arcOutlineBrush && m_arcBridgeBrush &&
+            (m_arcBrushRectDip.right > m_arcBrushRectDip.left + 1.0f) &&
+            (m_arcBrushRectDip.bottom > m_arcBrushRectDip.top + 1.0f);
+        D2D1::Matrix3x2F arcBrushTransform = D2D1::Matrix3x2F::Identity();
+        if (hasArcBrushes)
+        {
+            const float sx = (m_arcBrushRectDip.right - m_arcBrushRectDip.left) / static_cast<float>(kArcOutlineTexSize);
+            const float sy = (m_arcBrushRectDip.bottom - m_arcBrushRectDip.top) / static_cast<float>(kArcOutlineTexSize);
+            arcBrushTransform =
+                D2D1::Matrix3x2F::Scale(sx, sy) *
+                D2D1::Matrix3x2F::Translation(m_arcBrushRectDip.left, m_arcBrushRectDip.top);
+        }
+
+        // 1. Strictly-interior WCA edge bridge ([boundary - 2.5 px, boundary], zero protrusion outside):
+        //    overlaps the 1.0 px-inset WCA polygon HRGN by 1.5 px inward so zero black staircase dots leak.
         if (m_wcaBackdropActive)
         {
-            if (auto eb = mkBrush(tc.edgeBridgeColor))
-                m_d2dContext->DrawGeometry(arcGeo, eb.Get(), 2.2f);
+            if (auto bridgeGeo = BuildCurvedArcGeometry(arc, -1.25f * onePx))
+            {
+                if (hasArcBrushes)
+                {
+                    m_arcBridgeBrush->SetTransform(arcBrushTransform);
+                    m_d2dContext->DrawGeometry(bridgeGeo.Get(), m_arcBridgeBrush.Get(), 2.5f * onePx);
+                }
+                else if (auto eb = mkBrush(tc.edgeBridgeColor))
+                {
+                    m_d2dContext->DrawGeometry(bridgeGeo.Get(), eb.Get(), 2.5f * onePx);
+                }
+            }
         }
-        if (auto b = mkBrush(tc.ringStroke))
+
+        // 2. Flush 3D glass bevel centered directly on the exact arc boundary.
+        D2D1_RECT_F bounds{};
+        if (SUCCEEDED(arcGeo->GetBounds(nullptr, &bounds)) && bounds.bottom > bounds.top + 1.0f)
         {
-            m_d2dContext->DrawGeometry(arcGeo, b.Get(), 0.95f);
+            D2D1_GRADIENT_STOP stops[3] = {
+                { 0.0f, tc.outerBezelTop },
+                { 0.52f, tc.outerBezelMid },
+                { 1.0f, tc.outerBezelBot }
+            };
+            Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> gsc;
+            Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> lgb;
+            const float midX = (bounds.left + bounds.right) * 0.5f;
+            if (SUCCEEDED(m_d2dContext->CreateGradientStopCollection(stops, 3, gsc.GetAddressOf())) &&
+                SUCCEEDED(m_d2dContext->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(midX, bounds.top), D2D1::Point2F(midX, bounds.bottom)),
+                    gsc.Get(), lgb.GetAddressOf())) && lgb)
+            {
+                m_d2dContext->DrawGeometry(arcGeo, lgb.Get(), onePx);
+            }
+        }
+
+        // 3. Continuous 1-physical-pixel local-background-blended keyline at boundary + 0.5 px.
+        if (auto keylineGeo = BuildCurvedArcGeometry(arc, 0.5f * onePx))
+        {
+            if (hasArcBrushes)
+            {
+                m_arcOutlineBrush->SetTransform(arcBrushTransform);
+                m_d2dContext->DrawGeometry(keylineGeo.Get(), m_arcOutlineBrush.Get(), onePx);
+            }
+            else
+            {
+                D2D1_COLOR_F fbCol = tc.ringStroke;
+                fbCol.a = (std::min)(fbCol.a, 0.35f);
+                if (auto fb = mkBrush(fbCol))
+                    m_d2dContext->DrawGeometry(keylineGeo.Get(), fb.Get(), onePx);
+            }
         }
     }
 
@@ -2375,6 +3330,12 @@ namespace winrings
                 D2D1::RectF(centerPt.x - cw * 0.5f, cy - ch * 0.5f, centerPt.x + cw * 0.5f, cy + ch * 0.5f),
                 14.0f, 14.0f);
         }
+        m_lastHasSearchPill = hasQuery;
+        m_lastSearchPillRectDip = hasQuery ? searchPill.rect : D2D1::RectF();
+        m_lastHasCenterPill = hasSummary;
+        m_lastCenterPillRectDip = hasSummary ? centerPill.rect : D2D1::RectF();
+        if (m_isOpen)
+            UpdateOverlayHitRegion();
 
         // Pass A (when native WCA backdrop is active): sync exact SetWindowRgn matching A4S-Menu's native acrylic.
         if (wcaActive)
@@ -2461,23 +3422,81 @@ namespace winrings
         if (useNoise && annulusGeo)
             m_d2dContext->FillGeometry(annulusGeo.Get(), m_noiseBrush.Get());
 
-        // When native WCA acrylic is clipped by a 1-bit HRGN inset by 1.0 px, paint a silky antialiased
-        // 2.0 DIP edge bridge right over the 1px transition band (leaving the approved WCA interior 100% untouched),
-        // then layer a subtle top-lit 3D glass bezel + soft drop-edge shadow lip on outer and inner circles.
-        if (wcaActive)
+        // Compute DPI-aware outline geometry:
+        // - Edge bridge sits strictly inside [holeR, outerR], behind the bevel, sealing the 1.0 px-inset WCA HRGN.
+        // - Outer and inner 3D glass bevels sit centered flush on outerR and holeR.
+        // - Continuous 1-physical-pixel background-blended keylines sit tight at outerR + 0.5/dpi and holeR - 0.5/dpi.
+        const OutlineGeometry outlineGeom = ComputeOutlineGeometry(outerR, holeR, dpiScale);
+
+        // Sync cached outline & edge-bridge bitmap brushes if theme tint/glass changed or D2D target was recreated.
+        if (m_hasValidBgSamples && !m_outerBgSamples.empty() && !m_innerBgSamples.empty())
         {
-            if (auto br = mkBrush(tc.edgeBridgeColor))
+            const OutlineRgb ringTint{ tc.tintR, tc.tintG, tc.tintB };
+            const uint64_t tintAlphaKey = static_cast<uint64_t>(outline_detail::ClampFloatToByte(tc.tintAlpha));
+            const uint64_t wantOuterHash = ComputePerimeterColorHash(m_outerBgSamples, ringTint);
+            const uint64_t wantInnerHash = ComputePerimeterColorHash(m_innerBgSamples, ringTint);
+            const uint64_t wantOuterBridgeHash = HashMix(wantOuterHash, tintAlphaKey);
+            const uint64_t wantInnerBridgeHash = HashMix(wantInnerHash, tintAlphaKey);
+            if (EnsureOutlineBitmapBrushes())
             {
-                m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, outerR - 0.9f, outerR - 0.9f), br.Get(), 2.0f);
-                m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, holeR + 0.9f, holeR + 0.9f), br.Get(), 2.0f);
+                if (wantOuterHash != m_outerOutlineHash)
+                {
+                    if (UpdateOutlineBrushTexture(m_outerOutlineBitmap.Get(), m_outerBgSamples, ringTint))
+                        m_outerOutlineHash = wantOuterHash;
+                }
+                if (wantInnerHash != m_innerOutlineHash)
+                {
+                    if (UpdateOutlineBrushTexture(m_innerOutlineBitmap.Get(), m_innerBgSamples, ringTint))
+                        m_innerOutlineHash = wantInnerHash;
+                }
+                if (wantOuterBridgeHash != m_outerBridgeHash)
+                {
+                    if (UpdateBridgeBrushTexture(m_outerBridgeBitmap.Get(), m_outerBgSamples, ringTint, tc.tintAlpha))
+                        m_outerBridgeHash = wantOuterBridgeHash;
+                }
+                if (wantInnerBridgeHash != m_innerBridgeHash)
+                {
+                    if (UpdateBridgeBrushTexture(m_innerBridgeBitmap.Get(), m_innerBgSamples, ringTint, tc.tintAlpha))
+                        m_innerBridgeHash = wantInnerBridgeHash;
+                }
             }
         }
 
-        // Subtle outer & inner soft shadow feather for smooth 3D elevation against any wallpaper
-        if (auto shBr = mkBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, tc.isLightText ? 0.30f : 0.14f)))
+        const float outerBoxR = outlineGeom.outerKeylineR + 2.0f;
+        const float outerTexScale = (outerBoxR * 2.0f) / static_cast<float>(kOutlineTextureSize);
+        const D2D1::Matrix3x2F outerPolarTransform =
+            D2D1::Matrix3x2F::Scale(outerTexScale, outerTexScale) *
+            D2D1::Matrix3x2F::Translation(centerPt.x - outerBoxR, centerPt.y - outerBoxR);
+
+        const float innerBoxR = (std::max)(8.0f, holeR + 2.0f);
+        const float innerTexScale = (innerBoxR * 2.0f) / static_cast<float>(kOutlineTextureSize);
+        const D2D1::Matrix3x2F innerPolarTransform =
+            D2D1::Matrix3x2F::Scale(innerTexScale, innerTexScale) *
+            D2D1::Matrix3x2F::Translation(centerPt.x - innerBoxR, centerPt.y - innerBoxR);
+
+        if (wcaActive)
         {
-            m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, outerR + 0.65f, outerR + 0.65f), shBr.Get(), 1.3f);
-            m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, holeR - 0.55f, holeR - 0.55f), shBr.Get(), 1.1f);
+            if (m_hasValidBgSamples && m_outerBridgeBrush && m_innerBridgeBrush)
+            {
+                m_outerBridgeBrush->SetTransform(outerPolarTransform);
+                m_d2dContext->DrawEllipse(
+                    D2D1::Ellipse(centerPt, outlineGeom.edgeBridgeOuterR, outlineGeom.edgeBridgeOuterR),
+                    m_outerBridgeBrush.Get(), outlineGeom.edgeBridgeWidth);
+
+                m_innerBridgeBrush->SetTransform(innerPolarTransform);
+                m_d2dContext->DrawEllipse(
+                    D2D1::Ellipse(centerPt, outlineGeom.edgeBridgeInnerR, outlineGeom.edgeBridgeInnerR),
+                    m_innerBridgeBrush.Get(), outlineGeom.edgeBridgeWidth);
+            }
+            else if (auto br = mkBrush(tc.edgeBridgeColor))
+            {
+                m_d2dContext->DrawEllipse(
+                    D2D1::Ellipse(centerPt, outlineGeom.edgeBridgeOuterR, outlineGeom.edgeBridgeOuterR),
+                    br.Get(), outlineGeom.edgeBridgeWidth);
+                m_d2dContext->DrawEllipse(
+                    D2D1::Ellipse(centerPt, outlineGeom.edgeBridgeInnerR, outlineGeom.edgeBridgeInnerR),
+                    br.Get(), outlineGeom.edgeBridgeWidth);
+            }
         }
 
         auto makeRimGradient = [&](float yTop, float yBot, D2D1_COLOR_F cTop, D2D1_COLOR_F cMid, D2D1_COLOR_F cBot) {
@@ -2500,18 +3519,46 @@ namespace winrings
         if (auto outerGrad = makeRimGradient(centerPt.y - outerR, centerPt.y + outerR,
             tc.outerBezelTop, tc.outerBezelMid, tc.outerBezelBot))
         {
-            constexpr float kOuterRimW = 1.05f;
-            m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, outerR - kOuterRimW * 0.5f, outerR - kOuterRimW * 0.5f),
-                outerGrad.Get(), kOuterRimW);
+            m_d2dContext->DrawEllipse(
+                D2D1::Ellipse(centerPt, outlineGeom.outerBezelR, outlineGeom.outerBezelR),
+                outerGrad.Get(), outlineGeom.outerBezelWidth);
         }
 
-        // Optically recessed inner bevel (softer shadow at 12 o'clock, gentle catch-light at 6 o'clock)
+        // Optically recessed inner bevel centered flush on holeR
         if (auto innerGrad = makeRimGradient(centerPt.y - holeR, centerPt.y + holeR,
             tc.innerBezelTop, tc.innerBezelMid, tc.innerBezelBot))
         {
-            constexpr float kInnerRimW = 0.95f;
-            m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, holeR + kInnerRimW * 0.5f, holeR + kInnerRimW * 0.5f),
-                innerGrad.Get(), kInnerRimW);
+            m_d2dContext->DrawEllipse(
+                D2D1::Ellipse(centerPt, outlineGeom.innerBezelR, outlineGeom.innerBezelR),
+                innerGrad.Get(), outlineGeom.innerBezelWidth);
+        }
+
+        if (m_hasValidBgSamples && m_outerOutlineBrush && m_innerOutlineBrush)
+        {
+            m_outerOutlineBrush->SetTransform(outerPolarTransform);
+            m_d2dContext->DrawEllipse(
+                D2D1::Ellipse(centerPt, outlineGeom.outerKeylineR, outlineGeom.outerKeylineR),
+                m_outerOutlineBrush.Get(), outlineGeom.keylineWidth);
+
+            m_innerOutlineBrush->SetTransform(innerPolarTransform);
+            m_d2dContext->DrawEllipse(
+                D2D1::Ellipse(centerPt, outlineGeom.innerKeylineR, outlineGeom.innerKeylineR),
+                m_innerOutlineBrush.Get(), outlineGeom.keylineWidth);
+        }
+        else
+        {
+            // Graceful fallback when desktop capture is unavailable: subtle 1px ring-matched keyline.
+            D2D1_COLOR_F fbCol = tc.ringStroke;
+            fbCol.a = (std::min)(fbCol.a, 0.35f);
+            if (auto fb = mkBrush(fbCol))
+            {
+                m_d2dContext->DrawEllipse(
+                    D2D1::Ellipse(centerPt, outlineGeom.outerKeylineR, outlineGeom.outerKeylineR),
+                    fb.Get(), outlineGeom.keylineWidth);
+                m_d2dContext->DrawEllipse(
+                    D2D1::Ellipse(centerPt, outlineGeom.innerKeylineR, outlineGeom.innerKeylineR),
+                    fb.Get(), outlineGeom.keylineWidth);
+            }
         }
 
         // 2. Slot icons, running dots, selection circle & count badge (ZERO blue cone wedge!)
@@ -2595,9 +3642,15 @@ namespace winrings
                 {
                     if (auto bmp = GetOrCreateD2DBitmap(slot.iconBitmap.Get()))
                     {
-                        const float iconHalf = static_cast<float>(geom.iconSize * 0.46) * scale;
-                        const D2D1_RECT_F dst = D2D1::RectF(sc.x - iconHalf, sc.y - iconHalf, sc.x + iconHalf, sc.y + iconHalf);
-                        m_d2dContext->DrawBitmap(bmp.Get(), dst, iconAlpha);
+                        const float targetScale = static_cast<float>(selected ? kSelectedSlotScale : kIdleSlotScale);
+                        const bool settled = (openScale >= 0.999f) &&
+                            (std::abs(scale - targetScale) < 0.006f) &&
+                            !(m_dragActive && i == m_springSlotIndex);
+                        const float iconSizeDip = static_cast<float>(geom.iconSize * 0.92) * scale;
+                        const IconRectF ir = ComputeCrispIconDestRectDip(sc.x, sc.y, iconSizeDip, dpiScale, settled);
+                        const D2D1_RECT_F dst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                        m_d2dContext->DrawBitmap(
+                            bmp.Get(), &dst, iconAlpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
                     }
                 }
                 else if (m_glyphFormat)
@@ -2637,52 +3690,15 @@ namespace winrings
             }
         }
 
-        // Draw actively dragged slot icon on top during ring reorder
-        if (m_reorderActive && m_reorderCurrentIndex >= 0 && m_reorderCurrentIndex < slotCount)
-        {
-            const RingSlot& dragSlot = m_visibleSlots[static_cast<size_t>(m_reorderCurrentIndex)];
-            double ddx = m_reorderCursorDip.x - kCenterDip;
-            double ddy = m_reorderCursorDip.y - kCenterDip;
-            const double maxDragR = geom.outerRadius + 24.0;
-            const double curDist = std::hypot(ddx, ddy);
-            if (curDist > maxDragR && curDist > 0.001)
-            {
-                ddx *= (maxDragR / curDist);
-                ddy *= (maxDragR / curDist);
-            }
-            const D2D1_POINT_2F dc{ static_cast<float>(kCenterDip + ddx), static_cast<float>(kCenterDip + ddy) };
-            constexpr float kDragScale = 1.18f;
-            const float dragHaloR = static_cast<float>(geom.iconSize * 0.72) * (kDragScale / static_cast<float>(kSelectedSlotScale));
-
-            if (auto b = mkBrush(tc.slotSelectedFill))
-                m_d2dContext->FillEllipse(D2D1::Ellipse(dc, dragHaloR, dragHaloR), b.Get());
-            if (auto b = mkBrush(tc.accent))
-                m_d2dContext->DrawEllipse(D2D1::Ellipse(dc, dragHaloR, dragHaloR), b.Get(), 1.25f);
-
-            if (dragSlot.iconBitmap)
-            {
-                if (auto bmp = GetOrCreateD2DBitmap(dragSlot.iconBitmap.Get()))
-                {
-                    const float ih = static_cast<float>(geom.iconSize * 0.46) * kDragScale;
-                    m_d2dContext->DrawBitmap(bmp.Get(), D2D1::RectF(dc.x - ih, dc.y - ih, dc.x + ih, dc.y + ih), 1.0f);
-                }
-            }
-            else if (m_glyphFormat && !dragSlot.label.empty())
-            {
-                const std::wstring glyph(1, static_cast<wchar_t>(towupper(dragSlot.label[0])));
-                if (auto b = mkBrush(tc.textColor))
-                {
-                    m_d2dContext->DrawTextW(glyph.c_str(), 1, m_glyphFormat.Get(),
-                        D2D1::RectF(dc.x - dragHaloR, dc.y - dragHaloR, dc.x + dragHaloR, dc.y + dragHaloR), b.Get());
-                }
-            }
-        }
-
-        // 3. Submenu cards (Downloads/Folders/Collections/Search continuous curved half-ring + DWM window frames)
+        // 3. Submenu cards (Downloads/Folders/Collections/Search continuous curved half-ring + PIP window previews)
         if ((m_expandedSlotIndex >= 0 || m_searchArcActive) && !m_submenuCards.empty())
         {
             if (curvedArcGeo)
-                DrawCurvedArcTrack(curvedArcGeo.Get(), m_submenuArcLayout, tc, !hasLiveBackdrop, useNoise);
+                DrawCurvedArcTrack(curvedArcGeo.Get(), m_submenuArcLayout, tc, dpiScale, !hasLiveBackdrop, useNoise);
+
+            const float arcHalfW = (m_submenuHasArcTrack && m_submenuArcLayout.trackWidthDip > 4.0)
+                ? static_cast<float>(m_submenuArcLayout.trackWidthDip * 0.5)
+                : 28.0f;
 
             for (size_t i = 0; i < m_submenuCards.size(); ++i)
             {
@@ -2700,15 +3716,15 @@ namespace winrings
                     if (sel)
                     {
                         const D2D1_POINT_2F cc{ cx, cy };
-                        const float hoverR = (std::max)(hw, hh) + 2.5f;
-                        D2D1_COLOR_F g0 = tc.hoverRevealColor; g0.a = (m_config.theme == RingTheme::A4S) ? 0.34f : 0.40f;
+                        const float hoverR = (std::min)(arcHalfW - 4.5f, (std::max)(hw, hh) + 1.5f);
+                        D2D1_COLOR_F g0 = tc.hoverRevealColor; g0.a = (m_config.theme == RingTheme::A4S) ? 0.28f : 0.34f;
                         D2D1_COLOR_F g1 = tc.hoverRevealColor; g1.a = 0.0f;
                         D2D1_GRADIENT_STOP stops[2] = { { 0.0f, g0 }, { 1.0f, g1 } };
                         Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> gsc;
                         if (SUCCEEDED(m_d2dContext->CreateGradientStopCollection(stops, 2, gsc.GetAddressOf())))
                         {
                             Microsoft::WRL::ComPtr<ID2D1RadialGradientBrush> glow;
-                            const float gr = hoverR * 1.45f;
+                            const float gr = (std::min)(arcHalfW - 1.5f, hoverR * 1.25f);
                             if (SUCCEEDED(m_d2dContext->CreateRadialGradientBrush(
                                 D2D1::RadialGradientBrushProperties(cc, D2D1::Point2F(0, 0), gr, gr), gsc.Get(), glow.GetAddressOf())))
                             {
@@ -2718,14 +3734,19 @@ namespace winrings
                         if (auto b = mkBrush(tc.slotSelectedFill))
                             m_d2dContext->FillEllipse(D2D1::Ellipse(cc, hoverR, hoverR), b.Get());
                         if (auto b = mkBrush(tc.hoverRim))
-                            m_d2dContext->DrawEllipse(D2D1::Ellipse(cc, hoverR, hoverR), b.Get(), 1.4f);
+                            m_d2dContext->DrawEllipse(D2D1::Ellipse(cc, hoverR, hoverR), b.Get(), 1.15f);
                     }
                     if (card.subSlot->iconBitmap)
                     {
                         if (auto bmp = GetOrCreateD2DBitmap(card.subSlot->iconBitmap.Get()))
                         {
-                            const float ih = (std::min)(hw, hh) * 0.92f;
-                            m_d2dContext->DrawBitmap(bmp.Get(), D2D1::RectF(cx - ih, cy - ih, cx + ih, cy + ih), 1.0f);
+                            const bool settled = (openScale >= 0.999f) &&
+                                (std::abs(card.currentScale - card.targetScale) < 0.006);
+                            const float subSizeDip = (std::min)(hw, hh) * 1.68f;
+                            const IconRectF ir = ComputeCrispIconDestRectDip(cx, cy, subSizeDip, dpiScale, settled);
+                            const D2D1_RECT_F dst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                            m_d2dContext->DrawBitmap(
+                                bmp.Get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
                         }
                     }
                     else if (m_titleFormat && !card.subSlot->label.empty())
@@ -2737,32 +3758,156 @@ namespace winrings
                 }
                 else if (card.window)
                 {
-                    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, 8.0f, 8.0f);
+                    const float cornerR = m_submenuIsTitleColumn ? 8.0f : 10.0f;
+                    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, cornerR, cornerR);
+                    const RectD scaledRectDip{ rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top };
+                    const PipCardAnatomy anatomy = ComputePipCardAnatomy(scaledRectDip, m_submenuIsTitleColumn);
+                    const bool closeHot = (static_cast<int>(i) == m_hoveredCloseSubIndex);
+
+                    // Clean glass surface + elevation border
                     if (!hasLiveBackdrop)
                     {
                         D2D1_COLOR_F fill = tc.centerFill;
                         if (card.window->isMinimized)
-                            fill.a *= 0.65f;
+                            fill.a *= 0.88f;
                         if (auto b = mkBrush(fill))
                             m_d2dContext->FillRoundedRectangle(rr, b.Get());
                     }
+                    else
+                    {
+                        // Subtle uniform surface wash so header & close button stay crisp over any wallpaper
+                        D2D1_COLOR_F wash = tc.isLightText
+                            ? D2D1::ColorF(18.0f / 255.0f, 18.0f / 255.0f, 22.0f / 255.0f, sel ? 0.34f : 0.24f)
+                            : D2D1::ColorF(1.0f, 1.0f, 1.0f, sel ? 0.34f : 0.22f);
+                        if (auto wb = mkBrush(wash))
+                            m_d2dContext->FillRoundedRectangle(rr, wb.Get());
+                    }
                     if (useNoise)
                         m_d2dContext->FillRoundedRectangle(rr, m_noiseBrush.Get());
-                    if (auto b = mkBrush(sel ? tc.sectorStroke : tc.centerBorder))
-                        m_d2dContext->DrawRoundedRectangle(rr, b.Get(), sel ? 1.5f : (wcaActive ? (std::max)(1.10f, tc.hairlineWidth) : tc.hairlineWidth));
 
-                    if (m_smallFormat)
+                    if (auto b = mkBrush(sel ? tc.accent : tc.centerBorder))
+                        m_d2dContext->DrawRoundedRectangle(rr, b.Get(), sel ? 1.4f : (std::max)(1.0f / dpiScale, 1.0f));
+
+                    // App icon in header (or row)
+                    IWICBitmapSource* slotIconWic = (m_expandedSlotIndex >= 0 &&
+                        m_expandedSlotIndex < static_cast<int>(m_visibleSlots.size()))
+                        ? m_visibleSlots[static_cast<size_t>(m_expandedSlotIndex)].iconBitmap.Get()
+                        : nullptr;
+                    Microsoft::WRL::ComPtr<ID2D1Bitmap1> slotIconD2d = slotIconWic
+                        ? GetOrCreateD2DBitmap(slotIconWic)
+                        : nullptr;
+
+                    if (slotIconD2d && anatomy.iconRect.width > 4.0)
                     {
-                        D2D1_RECT_F textRect = (m_config.windowViewMode == WindowViewMode::TitleColumn)
-                            ? D2D1::RectF(rect.left + 8, rect.top, rect.right - 8, rect.bottom)
-                            : D2D1::RectF(rect.left + 6, rect.bottom - 20.0f, rect.right - 6, rect.bottom - 2.0f);
-                        const std::wstring txt = (card.window->isMinimized && m_config.windowViewMode == WindowViewMode::TitleColumn)
-                            ? (card.window->title + L" (minimized)")
+                        const IconRectF ir = ComputeCrispIconDestRectDip(
+                            static_cast<float>(anatomy.iconRect.left + anatomy.iconRect.width * 0.5),
+                            static_cast<float>(anatomy.iconRect.top + anatomy.iconRect.height * 0.5),
+                            static_cast<float>(anatomy.iconRect.width), dpiScale, true);
+                        const D2D1_RECT_F iconDst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                        m_d2dContext->DrawBitmap(
+                            slotIconD2d.Get(), &iconDst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+                    }
+
+                    // Window title (left-aligned with ellipsis, clear of icon and top-right X button)
+                    if (IDWriteTextFormat* titleFmt = m_pipTitleFormat ? m_pipTitleFormat.Get() : m_smallFormat.Get())
+                    {
+                        const D2D1_RECT_F textRect = D2D1::RectF(
+                            static_cast<float>(anatomy.titleRect.left),
+                            static_cast<float>(anatomy.titleRect.top),
+                            static_cast<float>(anatomy.titleRect.Right()),
+                            static_cast<float>(anatomy.titleRect.Bottom()));
+                        const std::wstring txt = card.window->isMinimized
+                            ? (card.window->title + L" \u00B7 Minimized")
                             : card.window->title;
                         D2D1_COLOR_F txtCol = tc.textColor;
-                        if (card.window->isMinimized) txtCol.a *= 0.72f;
+                        if (card.window->isMinimized)
+                            txtCol.a *= 0.82f;
                         if (auto b = mkBrush(txtCol))
-                            m_d2dContext->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), m_smallFormat.Get(), textRect, b.Get());
+                            m_d2dContext->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), titleFmt, textRect, b.Get());
+                    }
+
+                    // Top-right close (X) button to close this specific window/tab
+                    const D2D1_RECT_F closeRc = D2D1::RectF(
+                        static_cast<float>(anatomy.closeBtnRect.left),
+                        static_cast<float>(anatomy.closeBtnRect.top),
+                        static_cast<float>(anatomy.closeBtnRect.Right()),
+                        static_cast<float>(anatomy.closeBtnRect.Bottom()));
+                    if (closeHot)
+                    {
+                        if (auto redBr = mkBrush(D2D1::ColorF(232.0f / 255.0f, 17.0f / 255.0f, 35.0f / 255.0f, 0.94f)))
+                            m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(closeRc, 4.5f, 4.5f), redBr.Get());
+                    }
+                    else if (sel)
+                    {
+                        D2D1_COLOR_F subtleBg = tc.isLightText
+                            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f)
+                            : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f);
+                        if (auto bgBr = mkBrush(subtleBg))
+                            m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(closeRc, 4.5f, 4.5f), bgBr.Get());
+                    }
+                    const D2D1_COLOR_F xCol = closeHot
+                        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                        : D2D1::ColorF(tc.textColor.r, tc.textColor.g, tc.textColor.b, sel ? 0.78f : 0.48f);
+                    if (auto xBr = mkBrush(xCol))
+                    {
+                        const float xCx = (closeRc.left + closeRc.right) * 0.5f;
+                        const float xCy = (closeRc.top + closeRc.bottom) * 0.5f;
+                        constexpr float kArm = 3.6f;
+                        m_d2dContext->DrawLine(
+                            D2D1::Point2F(xCx - kArm, xCy - kArm),
+                            D2D1::Point2F(xCx + kArm, xCy + kArm), xBr.Get(), 1.35f);
+                        m_d2dContext->DrawLine(
+                            D2D1::Point2F(xCx + kArm, xCy - kArm),
+                            D2D1::Point2F(xCx - kArm, xCy + kArm), xBr.Get(), 1.35f);
+                    }
+
+                    // Inset preview viewport frame (live DWM thumbnail sits inside this rect;
+                    // if unavailable/minimized without DWM surface, show crisp icon fallback instead of blank box)
+                    if (!m_submenuIsTitleColumn && anatomy.thumbViewportRect.width > 12.0 && anatomy.thumbViewportRect.height > 12.0)
+                    {
+                        const D2D1_RECT_F vpRc = D2D1::RectF(
+                            static_cast<float>(anatomy.thumbViewportRect.left),
+                            static_cast<float>(anatomy.thumbViewportRect.top),
+                            static_cast<float>(anatomy.thumbViewportRect.Right()),
+                            static_cast<float>(anatomy.thumbViewportRect.Bottom()));
+                        const D2D1_ROUNDED_RECT vpRR = D2D1::RoundedRect(vpRc, 6.0f, 6.0f);
+
+                        D2D1_COLOR_F vpBg = tc.isLightText
+                            ? D2D1::ColorF(16.0f / 255.0f, 16.0f / 255.0f, 20.0f / 255.0f, card.hasLiveThumb ? 0.45f : 0.62f)
+                            : D2D1::ColorF(232.0f / 255.0f, 234.0f / 255.0f, 240.0f / 255.0f, card.hasLiveThumb ? 0.45f : 0.68f);
+                        if (auto b = mkBrush(vpBg))
+                            m_d2dContext->FillRoundedRectangle(vpRR, b.Get());
+
+                        D2D1_COLOR_F vpStroke = tc.isLightText
+                            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f)
+                            : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.10f);
+                        if (auto b = mkBrush(vpStroke))
+                            m_d2dContext->DrawRoundedRectangle(vpRR, b.Get(), 1.0f / dpiScale);
+
+                        if (!card.hasLiveThumb)
+                        {
+                            const float vpCx = (vpRc.left + vpRc.right) * 0.5f;
+                            const float vpCy = (vpRc.top + vpRc.bottom) * 0.5f;
+                            if (slotIconD2d)
+                            {
+                                const float fbSz = (std::min)(36.0f, (vpRc.bottom - vpRc.top) * 0.46f);
+                                const IconRectF ir = ComputeCrispIconDestRectDip(vpCx, vpCy - 8.0f, fbSz, dpiScale, true);
+                                const D2D1_RECT_F fbDst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                                m_d2dContext->DrawBitmap(
+                                    slotIconD2d.Get(), &fbDst, 0.92f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+                            }
+                            if (m_smallFormat)
+                            {
+                                const wchar_t* statusTxt = card.window->isMinimized ? L"Minimized" : L"Preview unavailable";
+                                if (auto b = mkBrush(tc.mutedTextColor))
+                                {
+                                    m_d2dContext->DrawTextW(statusTxt, static_cast<UINT32>(wcslen(statusTxt)),
+                                        m_smallFormat.Get(),
+                                        D2D1::RectF(vpRc.left + 8.0f, vpCy + 14.0f, vpRc.right - 8.0f, vpRc.bottom - 4.0f),
+                                        b.Get());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2842,6 +3987,50 @@ namespace winrings
         {
             if (auto b = mkBrush(tc.idleDotColor))
                 m_d2dContext->FillEllipse(D2D1::Ellipse(centerPt, 3.0f, 3.0f), b.Get());
+        }
+
+        // 5. Actively dragged slot icon drawn LAST on top of both the ring and center pill (zero clipping/occlusion)
+        if (m_reorderActive && m_reorderCurrentIndex >= 0 && m_reorderCurrentIndex < slotCount)
+        {
+            const RingSlot& dragSlot = m_visibleSlots[static_cast<size_t>(m_reorderCurrentIndex)];
+            double ddx = m_reorderCursorDip.x - kCenterDip;
+            double ddy = m_reorderCursorDip.y - kCenterDip;
+            const double maxDragR = geom.outerRadius + 24.0;
+            const double curDist = std::hypot(ddx, ddy);
+            if (curDist > maxDragR && curDist > 0.001)
+            {
+                ddx *= (maxDragR / curDist);
+                ddy *= (maxDragR / curDist);
+            }
+            const D2D1_POINT_2F dc{ static_cast<float>(kCenterDip + ddx), static_cast<float>(kCenterDip + ddy) };
+            constexpr float kDragScale = 1.18f;
+            const float dragHaloR = static_cast<float>(geom.iconSize * 0.72) * (kDragScale / static_cast<float>(kSelectedSlotScale));
+
+            if (auto b = mkBrush(tc.slotSelectedFill))
+                m_d2dContext->FillEllipse(D2D1::Ellipse(dc, dragHaloR, dragHaloR), b.Get());
+            if (auto b = mkBrush(tc.accent))
+                m_d2dContext->DrawEllipse(D2D1::Ellipse(dc, dragHaloR, dragHaloR), b.Get(), 1.25f);
+
+            if (dragSlot.iconBitmap)
+            {
+                if (auto bmp = GetOrCreateD2DBitmap(dragSlot.iconBitmap.Get()))
+                {
+                    const float iconSizeDip = static_cast<float>(geom.iconSize * 0.92) * kDragScale;
+                    const IconRectF ir = ComputeCrispIconDestRectDip(dc.x, dc.y, iconSizeDip, dpiScale, false);
+                    const D2D1_RECT_F dst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                    m_d2dContext->DrawBitmap(
+                        bmp.Get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+                }
+            }
+            else if (m_glyphFormat && !dragSlot.label.empty())
+            {
+                const std::wstring glyph(1, static_cast<wchar_t>(towupper(dragSlot.label[0])));
+                if (auto b = mkBrush(tc.textColor))
+                {
+                    m_d2dContext->DrawTextW(glyph.c_str(), 1, m_glyphFormat.Get(),
+                        D2D1::RectF(dc.x - dragHaloR, dc.y - dragHaloR, dc.x + dragHaloR, dc.y + dragHaloR), b.Get());
+                }
+            }
         }
 
         const HRESULT endHr = m_d2dContext->EndDraw();
@@ -3358,10 +4547,13 @@ namespace winrings
         m_pressKind = PressKind::None;
         m_pressSlotIndex = -1;
         m_pressSubIndex = -1;
+        m_pressOnCloseButton = false;
         m_reorderActive = false;
         m_reorderWasUnpinned = false;
         m_reorderFromIndex = -1;
         m_reorderCurrentIndex = -1;
+        if (m_hwnd && GetCapture() == m_hwnd)
+            ReleaseCapture();
         UpdateOverlayHitRegion();
         if (m_isOpen)
             Render();
@@ -3607,10 +4799,24 @@ namespace winrings
                 StepAnimations();
                 return 0;
             }
+            if (wp == kBgSampleTimerId)
+            {
+                if (m_isOpen && RefreshOutlineBackgroundSamples(false))
+                    Render();
+                return 0;
+            }
             break;
 
         case WM_MOUSEMOVE:
         {
+            if (GetCapture() == m_hwnd)
+            {
+                MSG queuedUp{};
+                const bool hasQueuedLeftUp = PeekMessageW(&queuedUp, m_hwnd, WM_LBUTTONUP, WM_LBUTTONUP, PM_NOREMOVE) != FALSE;
+                const bool leftDown = ((wp & MK_LBUTTON) != 0) || ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+                if (ShouldAutoReleaseOverlayCapture(true, leftDown, m_isOpen, m_isLockedOpen, hasQueuedLeftUp))
+                    CancelPendingPressAndReorder(true);
+            }
             if (!m_isOpen)
                 return 0;
 
@@ -3736,11 +4942,20 @@ namespace winrings
 
         case WM_LBUTTONDOWN:
         {
-            if (!m_isLockedOpen || m_dragActive || m_contextMenuOpen)
+            if (!m_isOpen || !m_isLockedOpen || m_dragActive || m_contextMenuOpen)
+            {
+                if (GetCapture() == m_hwnd)
+                    ReleaseCapture();
                 return 0;
+            }
             POINT clientPt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             POINT screenPt = clientPt;
             ClientToScreen(m_hwnd, &screenPt);
+            if (!IsPointInActiveBounds(screenPt))
+            {
+                SyncOverlayClickThrough(&screenPt);
+                return 0;
+            }
             if (!m_hasLastPointer && m_selectedIndex < 0 && m_selectedSubIndex < 0)
                 UpdatePointer(screenPt.x, screenPt.y);
             const PointD localDip{ clientPt.x / m_dpiScale, clientPt.y / m_dpiScale };
@@ -3753,6 +4968,21 @@ namespace winrings
                 m_pressSlotIndex = -1;
                 m_pressScreenPt = screenPt;
                 m_selectedSubIndex = hitSub;
+                m_pressOnCloseButton = false;
+                const auto& card = m_submenuCards[static_cast<size_t>(hitSub)];
+                if (card.window)
+                {
+                    const double s = card.currentScale;
+                    const double cx = card.boundsDip.left + card.boundsDip.width * 0.5;
+                    const double cy = card.boundsDip.top + card.boundsDip.height * 0.5;
+                    const RectD scaled{
+                        cx - card.boundsDip.width * 0.5 * s,
+                        cy - card.boundsDip.height * 0.5 * s,
+                        card.boundsDip.width * s,
+                        card.boundsDip.height * s
+                    };
+                    m_pressOnCloseButton = HitTestPipCloseButton(localDip, scaled, m_submenuIsTitleColumn);
+                }
                 SetCapture(m_hwnd);
                 return 0;
             }
@@ -3771,7 +5001,8 @@ namespace winrings
             }
 
             const RingGeometry geom = ActiveGeometry();
-            if (IsRingSlotPressWithinOuterRadius(dist, m_config.deadzoneDip, geom.outerRadius))
+            const double ringInnerFloor = (std::max)(m_config.deadzoneDip, geom.holeRadius - 2.0);
+            if (IsRingSlotPressWithinOuterRadius(dist, ringInnerFloor, geom.outerRadius))
             {
                 const int hitSlot = CalculateSectorIndex(dx, dy, static_cast<int>(m_visibleSlots.size()), m_config.deadzoneDip);
                 if (hitSlot >= 0)
@@ -3789,8 +5020,20 @@ namespace winrings
 
         case WM_LBUTTONUP:
         {
+            // IMPORTANT: Never call ReleaseCapture() before snapshotting/clearing m_reorderActive and
+            // m_pressKind! ReleaseCapture() synchronously sends WM_CAPTURECHANGED into HandleMessage(),
+            // which calls CancelPendingPressAndReorder(true) if press/reorder state is still active.
             if (!m_isLockedOpen)
+            {
+                m_pressKind = PressKind::None;
+                m_pressSlotIndex = -1;
+                m_pressSubIndex = -1;
+                m_pressOnCloseButton = false;
+                m_reorderActive = false;
+                if (GetCapture() == m_hwnd)
+                    ReleaseCapture();
                 return 0;
+            }
 
             POINT clientPt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             POINT screenPt = clientPt;
@@ -3860,9 +5103,12 @@ namespace winrings
             }
 
             const PressKind kind = m_pressKind;
+            const int pressedSub = m_pressSubIndex;
+            const bool pressedCloseBtn = m_pressOnCloseButton;
             m_pressKind = PressKind::None;
             m_pressSlotIndex = -1;
             m_pressSubIndex = -1;
+            m_pressOnCloseButton = false;
             if (GetCapture() == m_hwnd)
                 ReleaseCapture();
 
@@ -3874,6 +5120,25 @@ namespace winrings
             }
             if (kind == PressKind::SubmenuCard)
             {
+                if (pressedCloseBtn && pressedSub >= 0 && pressedSub < static_cast<int>(m_submenuCards.size()))
+                {
+                    const auto& card = m_submenuCards[static_cast<size_t>(pressedSub)];
+                    if (card.window)
+                    {
+                        const double s = card.currentScale;
+                        const double cx = card.boundsDip.left + card.boundsDip.width * 0.5;
+                        const double cy = card.boundsDip.top + card.boundsDip.height * 0.5;
+                        const RectD scaled{
+                            cx - card.boundsDip.width * 0.5 * s,
+                            cy - card.boundsDip.height * 0.5 * s,
+                            card.boundsDip.width * s,
+                            card.boundsDip.height * s
+                        };
+                        if (HitTestPipCloseButton(localDip, scaled, m_submenuIsTitleColumn, 4.0))
+                            CloseSubmenuWindowAt(pressedSub);
+                    }
+                    return 0;
+                }
                 const int hitSub = HitTestSubmenu(localDip);
                 if (hitSub >= 0 && hitSub < static_cast<int>(m_submenuCards.size()))
                 {
@@ -3904,8 +5169,13 @@ namespace winrings
 
         case WM_RBUTTONUP:
         {
-            POINT screenPt{};
-            GetCursorPos(&screenPt);
+            if (!m_isOpen)
+                return 0;
+            POINT clientPt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            POINT screenPt = clientPt;
+            ClientToScreen(m_hwnd, &screenPt);
+            if (!IsPointInActiveBounds(screenPt))
+                return 0;
             if (m_contextMenuOpen)
             {
                 m_pendingContextMenu = true;

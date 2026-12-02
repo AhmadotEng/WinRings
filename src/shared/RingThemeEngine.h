@@ -262,12 +262,12 @@ namespace winrings
             }
             else
             {
-                m.outerBezelTop = D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.85f };
-                m.outerBezelMid = m.ringStroke;
-                m.outerBezelBot = D2D1_COLOR_F{ rimR / 255.0f, rimG / 255.0f, rimB / 255.0f, 0.45f };
-                m.innerBezelTop = D2D1_COLOR_F{ rimR / 255.0f, rimG / 255.0f, rimB / 255.0f, 0.36f };
-                m.innerBezelMid = m.innerRimStroke;
-                m.innerBezelBot = D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.72f };
+                m.outerBezelTop = D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.38f };
+                m.outerBezelMid = D2D1_COLOR_F{ rimR / 255.0f, rimG / 255.0f, rimB / 255.0f, 0.30f };
+                m.outerBezelBot = D2D1_COLOR_F{ rimR / 255.0f, rimG / 255.0f, rimB / 255.0f, 0.24f };
+                m.innerBezelTop = D2D1_COLOR_F{ rimR / 255.0f, rimG / 255.0f, rimB / 255.0f, 0.22f };
+                m.innerBezelMid = D2D1_COLOR_F{ rimR / 255.0f, rimG / 255.0f, rimB / 255.0f, 0.24f };
+                m.innerBezelBot = D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.34f };
             }
         }
         else
@@ -294,23 +294,23 @@ namespace winrings
 
             m.outerBezelTop = m.isLightText
                 ? D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.25f }
-                : D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.85f };
+                : D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.38f };
             m.outerBezelMid = m.isLightText
                 ? D2D1_COLOR_F{ 118.0f / 255.0f, 118.0f / 255.0f, 124.0f / 255.0f, 0.42f }
-                : D2D1_COLOR_F{ 170.0f / 255.0f, 174.0f / 255.0f, 182.0f / 255.0f, 0.55f };
+                : D2D1_COLOR_F{ 170.0f / 255.0f, 174.0f / 255.0f, 182.0f / 255.0f, 0.30f };
             m.outerBezelBot = m.isLightText
                 ? D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.09f }
-                : D2D1_COLOR_F{ 120.0f / 255.0f, 126.0f / 255.0f, 138.0f / 255.0f, 0.42f };
+                : D2D1_COLOR_F{ 120.0f / 255.0f, 126.0f / 255.0f, 138.0f / 255.0f, 0.24f };
 
             m.innerBezelTop = m.isLightText
                 ? D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.07f }
-                : D2D1_COLOR_F{ 110.0f / 255.0f, 116.0f / 255.0f, 126.0f / 255.0f, 0.34f };
+                : D2D1_COLOR_F{ 110.0f / 255.0f, 116.0f / 255.0f, 126.0f / 255.0f, 0.22f };
             m.innerBezelMid = m.isLightText
                 ? D2D1_COLOR_F{ 108.0f / 255.0f, 108.0f / 255.0f, 114.0f / 255.0f, 0.32f }
-                : D2D1_COLOR_F{ 170.0f / 255.0f, 174.0f / 255.0f, 182.0f / 255.0f, 0.45f };
+                : D2D1_COLOR_F{ 170.0f / 255.0f, 174.0f / 255.0f, 182.0f / 255.0f, 0.24f };
             m.innerBezelBot = m.isLightText
                 ? D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.20f }
-                : D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.72f };
+                : D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.34f };
         }
 
         const BYTE fillR = detail::ClampByte(m.tintR * 255.0f);

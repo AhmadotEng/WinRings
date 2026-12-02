@@ -13,7 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../shared/MouseSafetyMath.h"
+#include "../shared/PipLayoutMath.h"
 #include "../shared/RadialMath.h"
+#include "../shared/RingOutlineMath.h"
 #include "../shared/WinRingsConfig.h"
 #include "AcrylicBackdrop.h"
 #include "DropTarget.h"
@@ -63,7 +66,8 @@ namespace winrings
 
         void OpenAt(int physicalX, int physicalY, std::vector<RingSlot> slots, bool lockOpen);
         void RepositionTo(int physicalX, int physicalY);
-        void LockOpen() noexcept { m_isLockedOpen = true; }
+        void LockOpen() noexcept;
+        void SyncOverlayClickThrough(const POINT* screenPt = nullptr) noexcept;
         void UpdatePointer(int physicalX, int physicalY);
         void HandleScrollWheel(int wheelDelta);
         void CommitSelectionAndClose();
@@ -81,6 +85,7 @@ namespace winrings
             const RingSlot* subSlot = nullptr;
             double currentScale = 1.0;
             double targetScale = 1.0;
+            bool hasLiveThumb = false;
         };
 
         enum class PressKind
@@ -128,6 +133,14 @@ namespace winrings
         void ReleaseGraphicsDevices();
         bool EnsureSwapChainSize(int widthPx, int heightPx);
         void EnsureNoiseBrush();
+        void ReleaseOutlineCaptureResources() noexcept;
+        bool EnsureOutlineCaptureSurface(int widthPx, int heightPx) noexcept;
+        bool EnsureOutlineBitmapBrushes();
+        bool EnsureArcOutlineBitmapBrushes();
+        bool UpdateOutlineBrushTexture(ID2D1Bitmap1* bmp, const std::vector<OutlineRgb>& samples, OutlineRgb ringTint);
+        bool UpdateBridgeBrushTexture(ID2D1Bitmap1* bmp, const std::vector<OutlineRgb>& samples, OutlineRgb ringTint, float tintAlpha);
+        bool UpdateArcBrushTextures(const std::vector<OutlineRgb>& gridSamples, OutlineRgb ringTint, float tintAlpha);
+        bool RefreshOutlineBackgroundSamples(bool force, const ThemeColors* overrideTc = nullptr);
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> GetOrCreateD2DBitmap(IWICBitmapSource* wicSource);
 
         RingGeometry ActiveGeometry() const noexcept;
@@ -140,11 +153,13 @@ namespace winrings
         void OpenSubmenuForSlot(int slotIndex, PointD originDip);
         void ClearSubmenu();
         int HitTestSubmenu(PointD localDip) const noexcept;
+        void CloseSubmenuWindowAt(int subIndex);
+        RectD ComputeWorkAreaLocalDip() const noexcept;
         void SyncDwmThumbnails();
         void StepAnimations();
         Microsoft::WRL::ComPtr<ID2D1Geometry> BuildAnnulusGeometry(float outerR, float holeR) const;
-        Microsoft::WRL::ComPtr<ID2D1Geometry> BuildCurvedArcGeometry(const IconArcLayout& arc) const;
-        void DrawCurvedArcTrack(ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc, bool paintFill, bool paintNoise);
+        Microsoft::WRL::ComPtr<ID2D1Geometry> BuildCurvedArcGeometry(const IconArcLayout& arc, float radialOffsetDip = 0.0f) const;
+        void DrawCurvedArcTrack(ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc, float dpiScale, bool paintFill, bool paintNoise);
         void Render();
         void ActivateSlotOrWindow(const RingSlot* slot, const WindowEntry* win, bool shiftHeld);
         void ShowContextMenuAt(POINT screenPt);
@@ -193,6 +208,7 @@ namespace winrings
         Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> m_titleFormat;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> m_smallFormat;
+        Microsoft::WRL::ComPtr<IDWriteTextFormat> m_pipTitleFormat;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> m_searchFormat;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> m_glyphFormat;
         Microsoft::WRL::ComPtr<IDCompositionDevice> m_dcompDevice;
@@ -206,6 +222,42 @@ namespace winrings
         ActiveBackdropBackend m_activeBackend = ActiveBackdropBackend::None;
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_noiseBitmap;
         Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_noiseBrush;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_outerOutlineBitmap;
+        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_outerOutlineBrush;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_innerOutlineBitmap;
+        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_innerOutlineBrush;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_outerBridgeBitmap;
+        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_outerBridgeBrush;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_innerBridgeBitmap;
+        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_innerBridgeBrush;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_arcOutlineBitmap;
+        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_arcOutlineBrush;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_arcBridgeBitmap;
+        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_arcBridgeBrush;
+        HDC m_bgSampleDc = nullptr;
+        HBITMAP m_bgSampleDib = nullptr;
+        HBITMAP m_bgSampleOldBmp = nullptr;
+        uint32_t* m_bgSampleBits = nullptr;
+        int m_bgSampleWidthPx = 0;
+        int m_bgSampleHeightPx = 0;
+        std::vector<OutlineRgb> m_outerBgSamples;
+        std::vector<OutlineRgb> m_innerBgSamples;
+        std::vector<OutlineRgb> m_arcBgSamples;
+        std::vector<uint8_t> m_outlineTexScratch;
+        uint64_t m_outerOutlineHash = 0;
+        uint64_t m_innerOutlineHash = 0;
+        uint64_t m_outerBridgeHash = 0;
+        uint64_t m_innerBridgeHash = 0;
+        uint64_t m_arcOutlineHash = 0;
+        D2D1_RECT_F m_arcBrushRectDip{};
+        bool m_hasValidBgSamples = false;
+        bool m_hasValidArcBgSamples = false;
+        int64_t m_lastBgSampleQpc = 0;
+        bool m_bgSampleTimerRunning = false;
+        D2D1_RECT_F m_lastCenterPillRectDip{};
+        bool m_lastHasCenterPill = false;
+        D2D1_RECT_F m_lastSearchPillRectDip{};
+        bool m_lastHasSearchPill = false;
         int m_swapWidthPx = 0;
         int m_swapHeightPx = 0;
 
@@ -230,6 +282,8 @@ namespace winrings
         int m_selectedIndex = -1;
         int m_expandedSlotIndex = -1;
         int m_selectedSubIndex = -1;
+        int m_hoveredCloseSubIndex = -1;
+        bool m_pressOnCloseButton = false;
         RectD m_submenuBoundsDip{};
         PointD m_corridorOriginDip{};
         bool m_submenuIsTitleColumn = false;
@@ -242,6 +296,7 @@ namespace winrings
         bool m_isOpen = false;
         bool m_isLockedOpen = false;
         bool m_openedForTrayPreview = false;
+        bool m_overlayClickThrough = true;
         bool m_overlayRegionClipped = false;
         uint64_t m_lastOverlayRegionHash = 0;
         bool m_contextMenuOpen = false;
