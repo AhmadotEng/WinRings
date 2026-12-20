@@ -387,6 +387,17 @@ namespace winrings
         if (_wcsicmp(FileNamePart(exePath).c_str(), L"explorer.exe") == 0)
             return L"File Explorer";
 
+        const std::wstring cacheKey = CanonicalPathKey(exePath);
+        static std::mutex s_verNameMutex;
+        static std::unordered_map<std::wstring, std::wstring> s_verNameCache;
+        if (!cacheKey.empty())
+        {
+            std::lock_guard<std::mutex> lock(s_verNameMutex);
+            if (auto it = s_verNameCache.find(cacheKey); it != s_verNameCache.end())
+                return it->second;
+        }
+
+        std::wstring resolved;
         DWORD handle = 0;
         const DWORD sz = GetFileVersionInfoSizeW(exePath.c_str(), &handle);
         if (sz > 0)
@@ -413,16 +424,35 @@ namespace winrings
                     const std::wstring prod = ReadVerString(buf.data(), lcp, L"ProductName");
                     const std::wstring desc = ReadVerString(buf.data(), lcp, L"FileDescription");
                     if (!desc.empty() && (prod.empty() || IsGenericWindowsProductName(prod)))
-                        return desc;
+                    {
+                        resolved = desc;
+                        break;
+                    }
                     if (!prod.empty() && !IsGenericWindowsProductName(prod))
-                        return prod;
+                    {
+                        resolved = prod;
+                        break;
+                    }
                     if (!desc.empty())
-                        return desc;
+                    {
+                        resolved = desc;
+                        break;
+                    }
                 }
             }
         }
 
-        return FileStemPart(exePath);
+        if (resolved.empty())
+            resolved = FileStemPart(exePath);
+
+        if (!cacheKey.empty())
+        {
+            std::lock_guard<std::mutex> lock(s_verNameMutex);
+            if (s_verNameCache.size() >= 512)
+                s_verNameCache.clear();
+            s_verNameCache.emplace(cacheKey, resolved);
+        }
+        return resolved;
     }
 
     std::wstring AppIndex::FindFriendlyNameForExe(const std::wstring& exePath) const
@@ -435,6 +465,18 @@ namespace winrings
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_exeToFriendlyName.find(key);
         if (it != m_exeToFriendlyName.end())
+            return it->second;
+        return {};
+    }
+
+    std::wstring AppIndex::FindFriendlyNameForAumid(const std::wstring& aumid) const
+    {
+        const std::wstring key = ToLowerFold(TrimCopyW(aumid));
+        if (key.empty())
+            return {};
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_aumidToFriendlyName.find(key);
+        if (it != m_aumidToFriendlyName.end())
             return it->second;
         return {};
     }
@@ -481,6 +523,7 @@ namespace winrings
         std::lock_guard<std::mutex> lock(m_mutex);
         m_entries.clear();
         m_exeToFriendlyName.clear();
+        m_aumidToFriendlyName.clear();
         m_iconCache.clear();
     }
 
@@ -511,9 +554,16 @@ namespace winrings
 
         if (!m_stopRequested.load(std::memory_order_acquire))
         {
+            std::unordered_map<std::wstring, std::wstring> aumidToName;
+            for (const auto& entry : collected)
+            {
+                if (!entry.aumid.empty() && !entry.name.empty())
+                    aumidToName.emplace(ToLowerFold(entry.aumid), entry.name);
+            }
             std::lock_guard<std::mutex> lock(m_mutex);
             m_entries = std::move(collected);
             m_exeToFriendlyName = std::move(exeToName);
+            m_aumidToFriendlyName = std::move(aumidToName);
         }
 
         m_lastRefreshTick.store(GetTickCount64(), std::memory_order_release);

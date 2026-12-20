@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "../shared/CrashGuard.h"
+#include "../shared/SettingsLayoutMath.h"
 #include "../shared/WinRingsApi.h"
 #include "../shared/WinRingsConfig.h"
 #include "../shared/WinRingsDeltaIpc.h"
@@ -1184,6 +1185,9 @@ namespace
                 g_runtime.status = WINRINGS_HOST_STATUS_FAILED;
             g_runtime.ui.NotifyHostStatusChanged();
             break;
+        case WINRINGS_DLL_STATUS_CONFIG_CHANGED:
+            g_runtime.ui.NotifyConfigChangedOnDisk();
+            break;
         }
     }
 
@@ -1575,8 +1579,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     {
         if (cmd == LaunchCommand::Host)
         {
+            int fwdRes = 0;
+            if (ShouldForwardDuplicateHostLaunchToSettings(true, noTray))
+                fwdRes = ForwardToExistingHost(LaunchCommand::Settings, g_runtime.hostControlMessage);
             if (SUCCEEDED(hrCo)) CoUninitialize();
-            return 0;
+            return fwdRes;
         }
         const int fwdRes = ForwardToExistingHost(cmd, g_runtime.hostControlMessage);
         if (SUCCEEDED(hrCo)) CoUninitialize();

@@ -22,6 +22,7 @@ namespace winrings
     {
         std::wstring normalizedKey;
         std::wstring exePath;
+        std::wstring aumid;
         std::wstring processName;
         Microsoft::WRL::ComPtr<IWICBitmapSource> iconBitmap;
         std::vector<WindowEntry> windows;
@@ -54,6 +55,8 @@ namespace winrings
         IWICImagingFactory* WicFactory() const noexcept { return m_wicFactory.Get(); }
 
         void ActivateWindow(HWND target, bool centerOnActiveMonitor, bool pointerFollow);
+        bool IsWindowOnTopLayer(HWND target) const noexcept;
+        void ArmLaunchForegroundPromotion(DWORD durationMs = 3500) noexcept;
         void CancelPointerGlide() noexcept;
         void OnUserMouseMove(POINT screenPt) noexcept;
         void OnGlideTimerTick() noexcept;
@@ -61,6 +64,8 @@ namespace winrings
         static void MinimizeWindow(HWND hwnd) noexcept;
         static void CloseWindow(HWND hwnd) noexcept;
         static void EndTaskForWindows(const std::vector<WindowEntry>& windows) noexcept;
+        static std::wstring TryGetProcessAumid(DWORD pid);
+        static std::wstring ResolveAumidForPackageFamily(const std::wstring& packageFamilyName);
         static std::wstring NormalizeAppKey(const std::wstring& exePath, const std::wstring& fallbackName);
         static bool AppKeysMatch(const std::wstring& a, const std::wstring& b);
         static bool IsEligibleWindow(HWND hwnd, HWND shellWindow, HWND ignoreHwnd,
@@ -71,7 +76,8 @@ namespace winrings
             LONG idObject, LONG idChild, DWORD eventThread, DWORD eventTime);
 
         Microsoft::WRL::ComPtr<IWICBitmapSource> ConvertHIconToWic(HICON hIcon);
-        Microsoft::WRL::ComPtr<IWICBitmapSource> GetWindowIconBitmap(HWND hwnd, const std::wstring& exePath);
+        Microsoft::WRL::ComPtr<IWICBitmapSource> GetWindowIconBitmap(
+            HWND hwnd, const std::wstring& exePath, const std::wstring& aumid);
         void SeedMruFromEnumWindows();
         void PromoteInMru(HWND hwnd);
         void RemoveFromMru(HWND hwnd);
@@ -81,10 +87,12 @@ namespace winrings
         bool m_shellHookRegistered = false;
         Microsoft::WRL::ComPtr<IWICImagingFactory> m_wicFactory;
         std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<IWICBitmapSource>> m_iconCache;
+        std::unordered_map<std::wstring, ULONGLONG> m_iconMissUntil;
 
         std::vector<HWND> m_mruOrder;
         HWND m_lastActiveWindow = nullptr;
         HWND m_previousActiveWindow = nullptr;
+        ULONGLONG m_pendingLaunchExpireTick = 0;
 
         // Non-blocking pointer glide state
         bool m_gliding = false;

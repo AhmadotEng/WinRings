@@ -523,15 +523,17 @@ namespace winrings
                 return a.writeTime > b.writeTime;
             });
 
-            const int limit = std::clamp(maxItems, 1, 9);
-            for (int i = 0; i < static_cast<int>(entries.size()) && i < limit; ++i)
+            const int eagerIconLimit = std::clamp(maxItems, 1, 6);
+            constexpr int kMaxFolderScrollItems = 64;
+            for (int i = 0; i < static_cast<int>(entries.size()) && i < kMaxFolderScrollItems; ++i)
             {
                 RingSlot sub;
                 sub.id = L"file-" + std::to_wstring(i);
                 sub.kind = entries[i].isDir ? SlotKind::Folder : SlotKind::File;
                 sub.label = entries[i].name;
                 sub.pathOrUrl = entries[i].fullPath;
-                sub.iconBitmap = tracker.GetShellIconBitmap(entries[i].fullPath);
+                if (i < eagerIconLimit)
+                    sub.iconBitmap = tracker.GetShellIconBitmap(entries[i].fullPath);
                 sub.isPinned = false;
                 folderSlot.subItems.push_back(std::move(sub));
             }
@@ -597,28 +599,61 @@ namespace winrings
             std::wstring resolvedExePath = expanded;
             if (cfg.kind == SlotKind::App)
             {
+                const std::wstring explicitAumid = ExtractShellAppsFolderAumid(expanded);
+                const std::wstring legacyPkgFamily = explicitAumid.empty()
+                    ? ExtractWindowsAppsPackageFamilyFromPath(expanded)
+                    : std::wstring();
+                std::wstring pinAumid = explicitAumid;
+                if (pinAumid.empty() && !legacyPkgFamily.empty())
+                {
+                    pinAumid = WindowTracker::ResolveAumidForPackageFamily(legacyPkgFamily);
+                    if (!pinAumid.empty())
+                        slot.pathOrUrl = MakeShellAppsFolderTarget(pinAumid);
+                }
+
                 const std::wstring key = WindowTracker::NormalizeAppKey(expanded, cfg.label);
                 bool matched = false;
                 auto bindGroup = [&](const AppWindowGroup& grp) {
                     slot.windows = grp.windows;
                     if (!grp.exePath.empty())
                         resolvedExePath = grp.exePath;
-                    slot.iconBitmap = grp.iconBitmap ? grp.iconBitmap : tracker.GetShellIconBitmap(expanded);
+                    if (pinAumid.empty() && !grp.aumid.empty() && !legacyPkgFamily.empty())
+                    {
+                        pinAumid = grp.aumid;
+                        slot.pathOrUrl = MakeShellAppsFolderTarget(pinAumid);
+                    }
+                    slot.iconBitmap = grp.iconBitmap ? grp.iconBitmap : tracker.GetShellIconBitmap(slot.pathOrUrl);
                     consumedKeys.insert(grp.normalizedKey);
                     matched = true;
                 };
 
-                // Exact path match first (including runAsAdmin apps so CMD/PowerShell Admin link to open windows)
-                for (const auto& grp : running)
+                // 1. Version-independent MSIX/UWP AUMID match (covers shell:AppsFolder\ and legacy WindowsApps pins)
+                if (!pinAumid.empty() || !legacyPkgFamily.empty())
                 {
-                    if (WindowTracker::AppKeysMatch(grp.normalizedKey, key))
+                    for (const auto& grp : running)
                     {
-                        bindGroup(grp);
-                        break;
+                        if (!grp.aumid.empty() && DoesPinnedMsixMatchRunningAumid(expanded, pinAumid, grp.aumid))
+                        {
+                            bindGroup(grp);
+                            break;
+                        }
                     }
                 }
-                // Fallback: match by executable filename (handles e.g. System32 vs SysWOW64 powershell.exe / cmd.exe)
-                if (!matched && !expanded.empty())
+
+                // 2. Exact path match for Win32 apps (including runAsAdmin apps so CMD/PowerShell Admin link to open windows)
+                if (!matched && explicitAumid.empty())
+                {
+                    for (const auto& grp : running)
+                    {
+                        if (WindowTracker::AppKeysMatch(grp.normalizedKey, key))
+                        {
+                            bindGroup(grp);
+                            break;
+                        }
+                    }
+                }
+                // 3. Fallback: match by executable filename (handles e.g. System32 vs SysWOW64 powershell.exe / cmd.exe)
+                if (!matched && explicitAumid.empty() && !expanded.empty())
                 {
                     const size_t slash = expanded.find_last_of(L"\\/");
                     const std::wstring cfgExeName = (slash != std::wstring::npos) ? expanded.substr(slash + 1) : expanded;
@@ -637,34 +672,50 @@ namespace winrings
                     }
                 }
                 if (!matched)
-                    slot.iconBitmap = tracker.GetShellIconBitmap(expanded);
+                {
+                    slot.iconBitmap = tracker.GetShellIconBitmap(slot.pathOrUrl);
+                    if (!slot.iconBitmap && slot.pathOrUrl != expanded)
+                        slot.iconBitmap = tracker.GetShellIconBitmap(expanded);
+                }
 
-                const std::wstring stem = FileStemOfPath(resolvedExePath);
-                const bool isExplorer = IsExplorerExecutablePath(resolvedExePath) ||
-                    _wcsicmp(stem.c_str(), L"explorer") == 0;
+                const bool isAppsFolderOnly = IsShellAppsFolderPath(resolvedExePath) ||
+                    (!matched && !pinAumid.empty() && IsShellAppsFolderPath(slot.pathOrUrl));
+                const std::wstring stem = isAppsFolderOnly ? std::wstring() : FileStemOfPath(resolvedExePath);
+                const bool isExplorer = !isAppsFolderOnly && (IsExplorerExecutablePath(resolvedExePath) ||
+                    _wcsicmp(stem.c_str(), L"explorer") == 0);
                 if (isExplorer)
                 {
                     auto explorerIcon = tracker.GetShellIconBitmap(!expanded.empty() ? expanded : resolvedExePath);
                     if (explorerIcon)
                         slot.iconBitmap = std::move(explorerIcon);
                 }
-                else if (_wcsicmp(stem.c_str(), L"control") == 0)
+                else if (!isAppsFolderOnly && _wcsicmp(stem.c_str(), L"control") == 0)
                 {
                     CollectMatchingExplorerWindows(running, slot.windows, [](const std::wstring& title) {
                         return ExplorerWindowMatchesControlPanel(title);
                     });
                 }
 
-                std::wstring friendly = isExplorer
-                    ? std::wstring(L"File Explorer")
-                    : (appIndex ? appIndex->FindFriendlyNameForExe(resolvedExePath) : L"");
-                if (friendly.empty())
-                    friendly = AppIndex::ResolveExecutableFriendlyName(resolvedExePath);
-                if (!friendly.empty() &&
-                    (cfg.label.empty() || _wcsicmp(cfg.label.c_str(), stem.c_str()) == 0))
+                std::wstring friendly;
+                if (isExplorer)
+                    friendly = L"File Explorer";
+                else if (!pinAumid.empty() && appIndex)
+                    friendly = appIndex->FindFriendlyNameForAumid(pinAumid);
+                if (friendly.empty() && !isAppsFolderOnly)
                 {
-                    slot.label = friendly;
+                    if (appIndex)
+                        friendly = appIndex->FindFriendlyNameForExe(resolvedExePath);
+                    if (friendly.empty())
+                        friendly = AppIndex::ResolveExecutableFriendlyName(resolvedExePath);
                 }
+                if (!friendly.empty())
+                {
+                    AddAliasUnique(slot.searchAliases, friendly);
+                    if (cfg.label.empty() || (!stem.empty() && _wcsicmp(cfg.label.c_str(), stem.c_str()) == 0))
+                        slot.label = friendly;
+                }
+                if (isAppsFolderOnly)
+                    resolvedExePath.clear();
             }
             else if (cfg.kind == SlotKind::File || cfg.kind == SlotKind::Folder || cfg.kind == SlotKind::Script)
             {
@@ -815,13 +866,17 @@ namespace winrings
                 s.kind = SlotKind::App;
                 const bool isExplorer = IsExplorerExecutablePath(grp.exePath) ||
                     _wcsicmp(grp.processName.c_str(), L"explorer") == 0;
-                std::wstring friendly = isExplorer
-                    ? std::wstring(L"File Explorer")
-                    : (appIndex ? appIndex->FindFriendlyNameForExe(grp.exePath) : L"");
+                std::wstring friendly;
+                if (isExplorer)
+                    friendly = L"File Explorer";
+                else if (!grp.aumid.empty() && appIndex)
+                    friendly = appIndex->FindFriendlyNameForAumid(grp.aumid);
+                if (friendly.empty() && appIndex && !grp.exePath.empty())
+                    friendly = appIndex->FindFriendlyNameForExe(grp.exePath);
                 if (friendly.empty() && !grp.exePath.empty())
                     friendly = AppIndex::ResolveExecutableFriendlyName(grp.exePath);
                 s.label = !friendly.empty() ? friendly : grp.processName;
-                s.pathOrUrl = grp.exePath;
+                s.pathOrUrl = PreferredPinTargetForRunningApp(grp.exePath, grp.aumid);
                 if (isExplorer && !grp.exePath.empty())
                     s.iconBitmap = tracker.GetShellIconBitmap(grp.exePath);
                 if (!s.iconBitmap)
@@ -939,35 +994,51 @@ namespace winrings
             return;
         }
 
-        constexpr const wchar_t* kAppsPrefix = L"shell:AppsFolder\\";
-        if (!runAsAdmin && arguments.empty() && pathOrUrl.rfind(kAppsPrefix, 0) == 0)
+        AllowSetForegroundWindow(ASFW_ANY);
+
+        const std::wstring appsAumid = ExtractShellAppsFolderAumid(pathOrUrl);
+        if (!appsAumid.empty() && arguments.empty())
         {
-            const std::wstring aumid = pathOrUrl.substr(wcslen(kAppsPrefix));
             Microsoft::WRL::ComPtr<IApplicationActivationManager> aam;
             if (SUCCEEDED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr,
                 CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(aam.GetAddressOf()))) && aam)
             {
                 DWORD pid = 0;
-                if (SUCCEEDED(aam->ActivateApplication(aumid.c_str(), nullptr, AO_NONE, &pid)))
+                if (SUCCEEDED(aam->ActivateApplication(appsAumid.c_str(), nullptr, AO_NONE, &pid)))
+                {
+                    if (pid != 0)
+                        AllowSetForegroundWindow(pid);
                     return;
+                }
             }
+            const std::wstring appsTarget = MakeShellAppsFolderTarget(appsAumid);
             SHELLEXECUTEINFOW seiApp{ sizeof(seiApp) };
-            seiApp.fMask = SEE_MASK_FLAG_NO_UI;
+            seiApp.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
             seiApp.lpVerb = L"open";
             seiApp.lpFile = L"explorer.exe";
-            seiApp.lpParameters = pathOrUrl.c_str();
+            seiApp.lpParameters = appsTarget.c_str();
             seiApp.nShow = SW_SHOWNORMAL;
-            ShellExecuteExW(&seiApp);
+            if (ShellExecuteExW(&seiApp) && seiApp.hProcess)
+            {
+                if (const DWORD launchedPid = GetProcessId(seiApp.hProcess))
+                    AllowSetForegroundWindow(launchedPid);
+                CloseHandle(seiApp.hProcess);
+            }
             return;
         }
 
         SHELLEXECUTEINFOW sei{ sizeof(sei) };
-        sei.fMask = runAsAdmin ? 0 : SEE_MASK_FLAG_NO_UI;
+        sei.fMask = (runAsAdmin ? 0 : SEE_MASK_FLAG_NO_UI) | SEE_MASK_NOCLOSEPROCESS;
         sei.lpVerb = runAsAdmin ? L"runas" : L"open";
         sei.lpFile = pathOrUrl.c_str();
         sei.lpParameters = arguments.empty() ? nullptr : arguments.c_str();
         sei.nShow = SW_SHOWNORMAL;
-        ShellExecuteExW(&sei);
+        if (ShellExecuteExW(&sei) && sei.hProcess)
+        {
+            if (const DWORD launchedPid = GetProcessId(sei.hProcess))
+                AllowSetForegroundWindow(launchedPid);
+            CloseHandle(sei.hProcess);
+        }
     }
 
     void SlotModel::RevealInExplorer(const std::wstring& path)

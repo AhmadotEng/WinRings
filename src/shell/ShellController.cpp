@@ -120,6 +120,9 @@ namespace winrings
         {
             if (hostWindow && IsWindow(hostWindow))
             {
+                DWORD hostPid = 0;
+                GetWindowThreadProcessId(hostWindow, &hostPid);
+                AllowSetForegroundWindow(hostPid ? hostPid : ASFW_ANY);
                 if (const UINT ctrlMsg = RegisterWindowMessageW(WINRINGS_HOST_CONTROL_MESSAGE_W))
                 {
                     if (PostMessageW(hostWindow, ctrlMsg, WINRINGS_HOST_CTRL_OPEN_UI, 0))
@@ -139,9 +142,12 @@ namespace winrings
             PROCESS_INFORMATION pi{};
             std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
             mutableCmd.push_back(L'\0');
+            AllowSetForegroundWindow(ASFW_ANY);
             if (CreateProcessW(exe.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
                 0, nullptr, nullptr, &si, &pi))
             {
+                if (pi.dwProcessId)
+                    AllowSetForegroundWindow(pi.dwProcessId);
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
             }
@@ -423,9 +429,13 @@ namespace winrings
                     RequestHostOpenSettings(m_shellModule, m_hostWindow, args.empty() ? L"--open" : args);
                 };
                 overlayCb.saveAndReloadConfig = [this](const SwitcherConfig& updated) {
-                    updated.Save();
+                    const bool saved = updated.Save();
+                    if (!saved)
+                        ShellDiagLog(L"ShellCtrl", L"saveAndReloadConfig: SwitcherConfig::Save failed");
                     m_config = updated;
                     ApplyLoadedConfig();
+                    if (saved)
+                        PostStatusToHost(WINRINGS_DLL_STATUS_CONFIG_CHANGED);
                 };
                 overlayCb.onExitRequested = [this]() {
                     if (m_previewMode)

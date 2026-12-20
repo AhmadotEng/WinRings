@@ -63,22 +63,21 @@ namespace winrings
     {
         switch (v)
         {
-        case SurfaceTexture::A4SAcrylic: return L"A4SAcrylic";
         case SurfaceTexture::TaskbarGlass: return L"TaskbarGlass";
         case SurfaceTexture::PureMatte: return L"PureMatte";
         }
-        return L"A4SAcrylic";
+        return L"TaskbarGlass";
     }
 
     const wchar_t* ToString(RingTheme v) noexcept
     {
         switch (v)
         {
-        case RingTheme::A4S: return L"A4S";
+        case RingTheme::Default: return L"Default";
         case RingTheme::DarkWood: return L"DarkWood";
         case RingTheme::Blue: return L"Blue";
         }
-        return L"A4S";
+        return L"Default";
     }
 
     const wchar_t* ToString(SlotKind v) noexcept
@@ -637,7 +636,9 @@ namespace winrings
                 SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
             }
 
-            const std::wstring tmpPath = path + L".tmp";
+            const std::wstring tmpPath = path + L"." +
+                std::to_wstring(GetCurrentProcessId()) + L"." +
+                std::to_wstring(GetCurrentThreadId()) + L".tmp";
             HANDLE file = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file == INVALID_HANDLE_VALUE)
@@ -1175,6 +1176,8 @@ namespace winrings
         TryGetDouble(*obj, "ringRadiusDip", cfg.ringRadiusDip);
         TryGetDouble(*obj, "iconSizeDip", cfg.iconSizeDip);
         TryGetDouble(*obj, "thumbnailScale", cfg.thumbnailScale);
+        TryGetBool(*obj, "pipHoverZoomEnabled", cfg.pipHoverZoomEnabled);
+        TryGetDouble(*obj, "pipHoverZoomScale", cfg.pipHoverZoomScale);
         TryGetBool(*obj, "disableOpeningAnimation", cfg.disableOpeningAnimation);
         if (TryGetWString(*obj, "windowViewMode", s))
         {
@@ -1187,16 +1190,17 @@ namespace winrings
         if (TryGetWString(*obj, "theme", s))
         {
             cfg.theme = ParseEnum<RingTheme>(s, cfg.theme, {
-                { L"A4S", RingTheme::A4S },
-                { L"A4SMenu", RingTheme::A4S },
+                { L"Default", RingTheme::Default },
+                { L"A4S", RingTheme::Default },
+                { L"A4SMenu", RingTheme::Default },
                 { L"DarkWood", RingTheme::DarkWood },
                 { L"Blue", RingTheme::Blue },
-                { L"LiquidGlass", RingTheme::A4S },
-                { L"Glass", RingTheme::A4S },
-                { L"Kiwi", RingTheme::A4S },
-                { L"Aura", RingTheme::A4S },
-                { L"Orbit", RingTheme::A4S },
-                { L"Outline", RingTheme::A4S }
+                { L"LiquidGlass", RingTheme::Default },
+                { L"Glass", RingTheme::Default },
+                { L"Kiwi", RingTheme::Default },
+                { L"Aura", RingTheme::Default },
+                { L"Orbit", RingTheme::Default },
+                { L"Outline", RingTheme::Default }
             });
         }
 
@@ -1204,7 +1208,8 @@ namespace winrings
         if (hasSurfaceTex)
         {
             cfg.surfaceTexture = ParseEnum<SurfaceTexture>(s, cfg.surfaceTexture, {
-                { L"A4SAcrylic", SurfaceTexture::A4SAcrylic },
+                { L"A4SAcrylic", SurfaceTexture::TaskbarGlass },
+                { L"A4S", SurfaceTexture::TaskbarGlass },
                 { L"TaskbarGlass", SurfaceTexture::TaskbarGlass },
                 { L"PureMatte", SurfaceTexture::PureMatte }
             });
@@ -1225,7 +1230,7 @@ namespace winrings
             }
             else
             {
-                cfg.surfaceTexture = SurfaceTexture::A4SAcrylic;
+                cfg.surfaceTexture = SurfaceTexture::TaskbarGlass;
                 cfg.useCustomSurfaceColor = false;
             }
         }
@@ -1238,6 +1243,7 @@ namespace winrings
         TryGetInt(*obj, "lightDarkMode", cfg.lightDarkMode);
         TryGetWString(*obj, "accentColor", cfg.accentColor);
         TryGetBool(*obj, "pointerFollow", cfg.pointerFollow);
+        TryGetBool(*obj, "clickActiveAppToMinimize", cfg.clickActiveAppToMinimize);
         TryGetBool(*obj, "shiftCenterOnActiveMonitor", cfg.shiftCenterOnActiveMonitor);
         TryGetBool(*obj, "includeUnpinnedRunningApps", cfg.includeUnpinnedRunningApps);
         TryGetInt(*obj, "maxSlots", cfg.maxSlots);
@@ -1284,6 +1290,7 @@ namespace winrings
         cfg.ringRadiusDip = std::clamp(cfg.ringRadiusDip, 72.0, 240.0);
         cfg.iconSizeDip = std::clamp(cfg.iconSizeDip, 24.0, 72.0);
         cfg.thumbnailScale = std::clamp(cfg.thumbnailScale, 0.5, 2.0);
+        cfg.pipHoverZoomScale = std::clamp(cfg.pipHoverZoomScale, 1.05, 1.50);
         cfg.glassLevel = std::clamp(cfg.glassLevel, 0, 100);
         cfg.lightDarkMode = std::clamp(cfg.lightDarkMode, 0, 100);
         cfg.maxSlots = std::clamp(cfg.maxSlots, 4, 24);
@@ -1357,6 +1364,8 @@ namespace winrings
         addDouble("ringRadiusDip", ringRadiusDip);
         addDouble("iconSizeDip", iconSizeDip);
         addDouble("thumbnailScale", thumbnailScale);
+        addBool("pipHoverZoomEnabled", pipHoverZoomEnabled);
+        addDouble("pipHoverZoomScale", pipHoverZoomScale);
         addBool("disableOpeningAnimation", disableOpeningAnimation);
         addWStr("windowViewMode", ToString(windowViewMode));
         addBool("fanOutSingleWindow", fanOutSingleWindow);
@@ -1370,6 +1379,7 @@ namespace winrings
         addInt("lightDarkMode", lightDarkMode);
         addWStr("accentColor", accentColor);
         addBool("pointerFollow", pointerFollow);
+        addBool("clickActiveAppToMinimize", clickActiveAppToMinimize);
         addBool("shiftCenterOnActiveMonitor", shiftCenterOnActiveMonitor);
         addBool("includeUnpinnedRunningApps", includeUnpinnedRunningApps);
         if (includeInlineProfiles)
@@ -1589,9 +1599,9 @@ namespace winrings
             }
             if (cfg.version < 3)
             {
-                cfg.surfaceTexture = SurfaceTexture::A4SAcrylic;
+                cfg.surfaceTexture = SurfaceTexture::TaskbarGlass;
                 cfg.useCustomSurfaceColor = false;
-                cfg.theme = RingTheme::A4S;
+                cfg.theme = RingTheme::Default;
                 cfg.glassLevel = 50;
                 cfg.lightDarkMode = 0;
                 if (_wcsicmp(cfg.accentColor.c_str(), L"#3186FF") == 0)

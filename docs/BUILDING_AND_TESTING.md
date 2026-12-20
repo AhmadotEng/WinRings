@@ -51,8 +51,8 @@ Must finish with **`Test-WinRingsProduct: ALL CHECKS PASSED`** across all 5 auto
    - `TestDownloadsAndSubmenuHoverTransitions` — Annular arc band hit-testing, direct switch across main-ring slots, top search arc transition (`-2`), outer reach cap.
    - `TestSearchScoring` — 4-tier matcher (prefix, word/CamelCase, acronym, substring, aliases).
    - `TestCrashGuard` — 3-in-180s sliding failure window and reset behavior.
-   - `TestConfigRoundTrip` — JSON v4 serialization/deserialization, defaults (`A4SAcrylic`, `glassLevel = 50`, `lightDarkMode = 0`, 2 default triggers), clamps, pinned slots & collections, and v2/v3 -> v4 migration.
-   - `TestThemeMaterialEngine` — `A4SAcrylic` calibrated native values, `TaskbarGlass` wide HostBackdrop curves, `PureMatte` zero-blur tint, arbitrary custom `surfaceColor` / `accentColor` parsing, and `GenerateAcrylicNoiseBgra256` mid-gray peak bounds.
+   - `TestConfigRoundTrip` — JSON v6 serialization/deserialization, defaults (`TaskbarGlass`, `glassLevel = 50`, `lightDarkMode = 0`, 2 default triggers), clamps, pinned slots & collections, and legacy migration (including `A4SAcrylic` / `A4S` -> `TaskbarGlass`).
+   - `TestThemeMaterialEngine` — `TaskbarGlass` wide HostBackdrop curves, `PureMatte` zero-blur tint, arbitrary custom `surfaceColor` / `accentColor` parsing, and `GenerateAcrylicNoiseBgra256` mid-gray peak bounds.
    - `TestTriggerModelAndDeltaIpc` — Key normalization (`RWin`/`RAlt`/`RCtrl`/`RShift`), `FormatTriggerBinding`, `AnalyzeTriggerConflict` notes, and surgical `ApplyDeltaToConfig` updates preserving `pinnedSlots`.
    - `TestSlotMatchingAndPreviews` — Explorer path detection, Downloads/Recycle Bin matching, PiP gating strictly on `SlotKind::App`.
    - `TestDragSpringAndReorder` — `500 ms` dwell + `420 ms` double-heartbeat pulse curve, reorder target clamping, vector element rotation.
@@ -65,7 +65,7 @@ Must finish with **`Test-WinRingsProduct: ALL CHECKS PASSED`** across all 5 auto
 
 ### Non-Injecting Preview & Settings Window (Recommended During Development)
 ```powershell
-# Standalone radial overlay outside explorer.exe (tests WCA glass, TaskbarGlass, PureMatte, 3D bezels, hit-testing)
+# Standalone radial overlay outside explorer.exe (tests TaskbarGlass, PureMatte, 3D bezels, hit-testing)
 .\build\stage\WinRings\WinRingsHost.exe --preview
 
 # Combined Tray + Handy-style Settings Window (destroys GPU/UI resources when closed)
@@ -88,6 +88,6 @@ Validates live injection, `--status` readiness (`ring=1`), `--toggle` open/close
 | :--- | :--- | :--- |
 | **User Config** | `%APPDATA%\WinRings\config.json` & `profiles\*.json` | JSON v6 global settings + standalone per-profile pin files (`SwitcherConfig`) |
 | **Favicon Cache** | `%APPDATA%\WinRings\icons\` | Cached website icons downloaded async by `SlotModel::FetchFaviconAsync` |
-| **Diagnostic Log** | `%APPDATA%\WinRings\shell_diag.log` | Host/shell handshake, trigger, DWM/WCA activation, and error telemetry |
+| **Diagnostic Log** | `%APPDATA%\WinRings\shell_diag.log` | Host/shell handshake, trigger, DWM/backdrop activation, and error telemetry |
 | **Safety Lock Registry** | `HKCU\Software\WinRings\HostSafety` | `CrashGuard` crash timestamps & `InjectionDisabled` flag (cleared via `--reset-safety`) |
 | **Installed Binaries** | `%LOCALAPPDATA%\WinRings\v1.0.0.0\` | `WinRingsSetup.exe` target installation folder |

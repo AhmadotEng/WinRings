@@ -44,10 +44,10 @@ namespace winrings
         return std::hypot(dxDip - ax, dyDip - ay) <= maxDist;
     }
 
-    // Strict geometric hit-test: returns true ONLY when the pointer lies directly on visible ring UI
-    // (the ring annulus, active drop zone during OLE drag, visible center/search pills, visible arc track,
-    // or visible submenu window cards). Empty space outside outerRadius and inside the transparent hole
-    // always returns false so the overlay never steals clicks when the mouse is not on the ring.
+    // Strict geometric hit-test: returns true when the pointer lies inside the ring disk
+    // (center deadzone, highlighted inner sector wedges, and icon annulus up to outerRadius + 2 DIP),
+    // active drop zone during OLE drag, visible center/search pills, visible arc track, or visible
+    // submenu window cards. Empty space outside outerRadius (and in the gap before the arc) always returns false.
     inline bool IsPointStrictlyOnRingSurface(
         double dxDip,
         double dyDip,
@@ -62,7 +62,8 @@ namespace winrings
         const RectD& searchPillDip,
         bool hasArcTrack,
         const IconArcLayout& arcLayout,
-        const std::vector<RectD>& submenuWindowCardsDip) noexcept
+        const std::vector<RectD>& submenuWindowCardsDip,
+        double centerDeadzoneDip = 0.0) noexcept
     {
         const double dist = std::hypot(dxDip, dyDip);
 
@@ -70,9 +71,12 @@ namespace winrings
         if (isDragActive && dist <= outerRadiusDip + 4.0)
             return true;
 
-        // Visible ring annulus: strictly [holeRadius - 2, outerRadius + 2] DIP.
-        const double innerMin = (std::max)(0.0, holeRadiusDip - 2.0);
-        if (dist >= innerMin && dist <= outerRadiusDip + 2.0)
+        (void)holeRadiusDip;
+        (void)centerDeadzoneDip;
+
+        // Full ring disk: center deadzone, highlighted inner sector wedges, and icon annulus.
+        // Everything outside outerRadius + 2 DIP remains strictly click-through (unless on an arc/PIP/pill).
+        if (dist <= outerRadiusDip + 2.0)
             return true;
 
         const PointD local{ centerDipX + dxDip, centerDipY + dyDip };

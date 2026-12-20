@@ -108,4 +108,28 @@ namespace winrings
     {
         return !isDefault && !isSMenu;
     }
+
+    inline bool ShouldForwardDuplicateHostLaunchToSettings(
+        bool isDefaultHostCommand,
+        bool isNoTrayFlag) noexcept
+    {
+        return isDefaultHostCommand && !isNoTrayFlag;
+    }
+
+    inline bool ShouldSendLivePreviewUpdate(
+        bool livePreviewSent,
+        bool forceSendLook,
+        POINT prevAnchor,
+        POINT nextAnchor,
+        const wchar_t* prevProfileId,
+        const wchar_t* nextProfileId) noexcept
+    {
+        if (!livePreviewSent || forceSendLook)
+            return true;
+        if (prevAnchor.x != nextAnchor.x || prevAnchor.y != nextAnchor.y)
+            return true;
+        const wchar_t* a = prevProfileId ? prevProfileId : L"";
+        const wchar_t* b = nextProfileId ? nextProfileId : L"";
+        return _wcsicmp(a, b) != 0;
+    }
 } // namespace winrings

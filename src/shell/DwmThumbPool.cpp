@@ -108,7 +108,8 @@ namespace winrings
         int widthPx,
         int heightPx,
         COLORREF backdropColor,
-        BYTE opacity)
+        BYTE opacity,
+        bool bringToTop)
     {
         if (slotIndex >= kPoolSize || !sourceHwnd || !IsWindow(sourceHwnd) ||
             !IsWindowVisible(sourceHwnd) || IsWindowDwmCloaked(sourceHwnd))
@@ -162,26 +163,43 @@ namespace winrings
         }
 
         const PipPixelRect fit = ComputePipThumbFitRectPx(w, h, srcSize.cx, srcSize.cy);
-        DWM_THUMBNAIL_PROPERTIES props{};
-        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-        props.fVisible = TRUE;
-        props.fSourceClientAreaOnly = FALSE;
-        props.opacity = opacity;
-        props.rcDestination = RECT{ fit.left, fit.top, fit.right, fit.bottom };
-
-        if (FAILED(DwmUpdateThumbnailProperties(slot.thumb, &props)))
-        {
-            HideCard(slotIndex);
-            return false;
-        }
-
         const bool geomChanged = !slot.visible ||
             slot.leftPx != screenLeftPx || slot.topPx != screenTopPx ||
             slot.widthPx != w || slot.heightPx != h;
-        if (geomChanged)
+        const bool thumbPropsChanged = !slot.visible ||
+            slot.fitLeft != fit.left || slot.fitTop != fit.top ||
+            slot.fitRight != fit.right || slot.fitBottom != fit.bottom ||
+            slot.opacity != opacity;
+
+        if (thumbPropsChanged)
         {
-            SetWindowPos(slot.cardHwnd, HWND_TOPMOST, screenLeftPx, screenTopPx, w, h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            DWM_THUMBNAIL_PROPERTIES props{};
+            props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+            props.fVisible = TRUE;
+            props.fSourceClientAreaOnly = FALSE;
+            props.opacity = opacity;
+            props.rcDestination = RECT{ fit.left, fit.top, fit.right, fit.bottom };
+
+            if (FAILED(DwmUpdateThumbnailProperties(slot.thumb, &props)))
+            {
+                HideCard(slotIndex);
+                return false;
+            }
+            slot.fitLeft = fit.left;
+            slot.fitTop = fit.top;
+            slot.fitRight = fit.right;
+            slot.fitBottom = fit.bottom;
+            slot.opacity = opacity;
+        }
+
+        if (geomChanged || bringToTop)
+        {
+            UINT swpFlags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if (!geomChanged)
+                swpFlags |= SWP_NOMOVE | SWP_NOSIZE;
+            if (slot.visible && !bringToTop)
+                swpFlags |= SWP_NOZORDER;
+            SetWindowPos(slot.cardHwnd, HWND_TOPMOST, screenLeftPx, screenTopPx, w, h, swpFlags);
             slot.leftPx = screenLeftPx;
             slot.topPx = screenTopPx;
             slot.widthPx = w;
@@ -212,6 +230,11 @@ namespace winrings
         slot.topPx = 0;
         slot.widthPx = 0;
         slot.heightPx = 0;
+        slot.fitLeft = 0;
+        slot.fitTop = 0;
+        slot.fitRight = 0;
+        slot.fitBottom = 0;
+        slot.opacity = 255;
         slot.visible = false;
     }
 

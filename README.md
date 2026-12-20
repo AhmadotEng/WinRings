@@ -17,7 +17,7 @@
 
 ---
 
-**WinRings** integrates cleanly into Windows 11 `explorer.exe` to give you an instant-opening, native **Direct2D + DirectComposition** radial switcher with real Windows 11 WCA acrylic glass, smooth 3D glass bevel rims, multi-profile rings, live rounded DWM window thumbnails, type-to-search, `Downloads`/folder fan-outs with OLE drag-out, spring-loaded drag-and-drop window switching, and a single combined lightweight Settings & Tray app (**`WinRingsHost.exe`**) that releases all GPU resources when closed.
+**WinRings** integrates cleanly into Windows 11 `explorer.exe` to give you an instant-opening, native **Direct2D + DirectComposition** radial switcher with Windows 11 `HostBackdrop` acrylic glass, smooth 3D glass bevel rims, multi-profile rings, live rounded DWM window thumbnails, type-to-search, `Downloads`/folder fan-outs with OLE drag-out, spring-loaded drag-and-drop window switching, and a single combined lightweight Settings & Tray app (**`WinRingsHost.exe`**) that releases all GPU resources when closed.
 
 WinRings stays strictly focused on the **Radial Switcher & Gesture Launcher** — it never hooks Windows taskbar modules, system tray UI, or Start Menu internals, so it runs cleanly alongside any companion desktop tools.
 
@@ -49,10 +49,10 @@ Download **`WinRingsSetup.exe`** from the [Releases](https://github.com/AhmadotE
 .\WinRingsSetup.exe --install --silent
 ```
 
-This verifies payloads with `BCrypt` SHA-256, installs the two runtime binaries to:
+This verifies LZMS-compressed payloads with `BCrypt` SHA-256, installs the two runtime binaries to:
 
 ```text
-%LOCALAPPDATA%\WinRings\v1.0.0.0\
+%LOCALAPPDATA%\Programs\WinRings\
   ├── WinRingsHost.exe
   └── WinRingsShell.dll
 ```
@@ -77,8 +77,8 @@ and registers `WinRingsHost.exe` under `HKCU\Software\Microsoft\Windows\CurrentV
 
 Left-click the **blue twin-ring tray icon** to open WinRings Settings (`840 × 560 DIP`):
 
-- **General:** Record up to **8 triggers** (mouse buttons, `Right+Left` chord, keyboard shortcuts, or solo `Win`/`Alt` taps), assign any trigger to any profile, review inline Windows conflict notes, and toggle behavior options (`Tap to Open / Close`, `Hold, Point & Release`, `Double-Tap for Last 2 Apps`, `Glide Pointer to Window`).
-- **Appearance:** Switch live between **3 genuine surface textures** — **`A4S Acrylic`** (native Windows 11 WCA acrylic + `1.0 px`-inset smooth 3D glass bezel rims), **`Taskbar Glass`** (`HostBackdrop` wide blur), and **`Matte Tint`** (zero blur) — tint with Dark / Light / `Auto System` / custom `#RRGGBB` colors, and tune **Glass / Opacity**, **Brightness**, and **Ring Size** over the **real live Ring** docked in the preview stage.
+- **General:** Record up to **8 triggers** (mouse buttons, `Right+Left` chord, keyboard shortcuts, or solo `Win`/`Alt` taps), assign any trigger to any profile, review inline Windows conflict notes, switch Active Behavior (**`Hold`** vs **`Toggle`**), toggle behavior options (`Hold, Point & Release`, `Double-Tap for Last 2 Apps`, `Glide Pointer to Window`, `Click Top App to Hide`), and tune **PIP Window Size (`70%–150%`)** + **`Expand on Hover` (`105%–150%`)** on a live 1:1 preview stage.
+- **Appearance:** Switch live between **2 genuine surface textures** — **`Taskbar Glass`** (`HostBackdrop` wide blur) and **`Matte Tint`** (zero blur) — tint with Dark / Light / `Auto System` / custom `#RRGGBB` colors, and tune **Glass / Opacity**, **Brightness**, and **Ring Size** over the **real live Ring** docked in the preview stage.
 - **Profiles:** Unified expandable sidebar group showing **`default`**, built-in **`SMenu`**, and your custom profiles. Hover the `Profiles` group to reveal the **`+`** (create profile) and **box-and-pen** (rename profile) icons cleanly. Inside each profile, toggle **Include Running Apps**, open its JSON **`Config`**, **Reset** (available on every profile) or **Delete** (custom profiles), and add/edit pinned **Apps / Files**, **Folders**, or **Links / Commands**.
 
 ### 3. Multi-Profile Rings & Built-In `SMenu`
@@ -99,12 +99,13 @@ These built-in workflows are easy to miss at first glance:
 - **Spring-Loaded Window Switching (Drag & Hover `0.5 s`):**
   While dragging a file from Explorer or your desktop, summon the Ring and hover over any **App** or **Folder** icon for `~0.5 s`. The icon plays a double-heartbeat pulse and brings that target window to the front while you keep holding the file so you can drop it directly inside.
 - **Downloads / Folder Fan-Out with Direct OLE Drag-Out:**
-  Hover **`Downloads`** (or any pinned folder) to fan out the **9 newest files** along a curved acrylic half-ring. Drag any file straight out of the arc into Discord, Chrome, VS Code, another folder, or the **Recycle Bin** slot — the Ring stays open behind your drag.
+  Hover **`Downloads`** (or any pinned folder) to fan out the **6 newest items** (folders mixed with files, newest to oldest) along a concentric curved acrylic arc — scroll the mouse wheel to browse up to **64 items**, and drag any file straight out of the arc into Discord, Chrome, VS Code, another folder, or the **Recycle Bin** slot while the Ring stays open.
 - **Direct Slot Drops:**
   Drop files onto an **App / Script** slot to launch with those files as arguments, onto a **Folder** slot to copy into it (`FO_COPY` with undo support), or onto **Recycle Bin** to recycle them.
-- **Quick Window Controls & Taskbar-Style Right-Click Menu:**
-  - Hover any multi-window app to fan out up to **9 live rounded DWM window previews**; **middle-click** any preview card to close that window immediately.
-  - **Right-click** any icon on the Ring for the native Direct2D flyout (`End task`, `Close all windows`, `Minimize`, `Open file location`, `Run as administrator`, `Pin / Unpin`, `Hide from ring`).
+- **Quick Window Controls, Click-to-Hide & Orbital Mini-Ring Context Menu:**
+  - Hover any running app to fan out up to **9 live rounded DWM window previews** on a concentric curve (with configurable expand-on-hover and a top-right **`×`** close button on every card; **middle-click** also closes immediately).
+  - Click an already-visible top-layer app icon to **minimize/hide** it (configurable via **`Click Top App to Hide`**).
+  - **Right-click** any icon on the Ring to open the native in-overlay **Orbital Mini-Ring** directly around that icon (`End task`, `Close all windows`, `Minimize`, `Open file location`, `Run as administrator`, `Pin / Unpin`, `Hide from ring`).
 - **One-Click Corner Pause & Zero-GPU Idle:**
   Click **`● Active`** in the bottom-left corner of the Settings window to pause/resume the Ring engine instantly. Closing Settings (`X`) destroys the window and all D3D11/D2D1 GPU resources and trims working-set memory (`0%` GPU at idle).
 - **`Shift` Center-on-Monitor & `Win+Key` Recovery:**
@@ -114,7 +115,7 @@ These built-in workflows are easy to miss at first glance:
 
 ## Active Architecture & Binaries
 
-WinRings v4.0.0 runs with just **2 runtime binaries** plus a single-file installer (all pure native C++17 `x64`, static `/MT`, zero `.NET`/CLR):
+WinRings v4.2.0 runs with just **2 runtime binaries** plus a single-file installer (all pure native C++17 `x64`, static `/MT`, zero `.NET`/CLR):
 
 ```mermaid
 flowchart LR
@@ -137,28 +138,28 @@ flowchart LR
 
 ```powershell
 # Open the Settings window (with live Ring stage on Appearance & Profiles)
-& "$env:LOCALAPPDATA\WinRings\v1.0.0.0\WinRingsHost.exe" --open
+& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --open
 
 # Check live host & shell status
-& "$env:LOCALAPPDATA\WinRings\v1.0.0.0\WinRingsHost.exe" --status
+& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --status
 
 # Toggle the Radial Ring overlay
-& "$env:LOCALAPPDATA\WinRings\v1.0.0.0\WinRingsHost.exe" --toggle
+& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --toggle
 
 # Hot-reload %APPDATA%\WinRings\config.json & profiles\*.json into Explorer
-& "$env:LOCALAPPDATA\WinRings\v1.0.0.0\WinRingsHost.exe" --reload
+& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --reload
 
 # Run the standalone Ring Preview Window (without Explorer injection)
-& "$env:LOCALAPPDATA\WinRings\v1.0.0.0\WinRingsHost.exe" --preview
+& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --preview
 
 # Run headless supervisor without a system tray icon
-& "$env:LOCALAPPDATA\WinRings\v1.0.0.0\WinRingsHost.exe" --no-tray
+& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --no-tray
 
 # Reset the 3-crash-in-180s safety circuit breaker
-& "$env:LOCALAPPDATA\WinRings\v1.0.0.0\WinRingsHost.exe" --reset-safety
+& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --reset-safety
 
 # Cleanly disarm and exit WinRings
-& "$env:LOCALAPPDATA\WinRings\v1.0.0.0\WinRingsHost.exe" --exit
+& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --exit
 ```
 
 ---
@@ -205,11 +206,11 @@ Verifies x64 PE headers, zero CLR imports, `WinRingsShell.dll` exports, `--versi
 
 - **[AGENTS.md](AGENTS.md)** — Engineering methodology, invariants, verification loop, and context pointers.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Combined 2-runtime-binary architecture, Explorer injection & `WM_COPYDATA` delta IPC, and active module inventory.
-- **[docs/VISUAL_SYSTEM.md](docs/VISUAL_SYSTEM.md)** — Dual-HWND native WCA acrylic pipeline, `1.0 px`-inset clipping, 3D glass bezels, `RingThemeEngine.h`, and `dwmcore`/Direct2D calibration.
+- **[docs/VISUAL_SYSTEM.md](docs/VISUAL_SYSTEM.md)** — Single-HWND GPU-antialiased `TaskbarGlass` (`HostBackdropBrush` + DXGI alpha mask) and `PureMatte` (`MatteDComp`) pipeline, 3D glass bezels, `RingThemeEngine.h`, and `dwmcore`/Direct2D calibration.
 - **[docs/INTERACTION_AND_MATH.md](docs/INTERACTION_AND_MATH.md)** — `InputEngine` triggers, click-vs-drag, `RadialMath.h` corridors/arcs, drag-and-drop workflows, spring-loading, reorder math, and 4-tier search.
 - **[docs/BUILDING_AND_TESTING.md](docs/BUILDING_AND_TESTING.md)** — MSVC x64 build pipeline, 5 verification gates, safe `--preview`/`--open` testing, and `shell_diag.log` diagnostics.
 - **[docs/ROADMAP_AND_IDEAS.md](docs/ROADMAP_AND_IDEAS.md)** — Roadmap and architecture ideas for WinRings v4.1+.
-- **[CHANGELOG.md](CHANGELOG.md)** — Complete release history (`v1.0.0` through `v4.0.0`).
+- **[CHANGELOG.md](CHANGELOG.md)** — Complete release history (`v1.0.0` through `v4.2.0`).
 
 ---
 

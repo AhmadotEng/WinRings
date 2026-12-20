@@ -14,7 +14,7 @@ namespace winrings
 {
     struct RingMaterialSpec
     {
-        SurfaceTexture surfaceTexture = SurfaceTexture::A4SAcrylic;
+        SurfaceTexture surfaceTexture = SurfaceTexture::TaskbarGlass;
 
         // Live HostBackdrop + D2D1 effect graph recipe (used by AcrylicBackdrop)
         float blurSigma = 30.0f;
@@ -49,8 +49,7 @@ namespace winrings
         D2D1_COLOR_F mutedTextColor{};
         D2D1_COLOR_F idleDotColor{};
 
-        // 3D Glass bezel & WCA edge-bridge stops
-        D2D1_COLOR_F edgeBridgeColor{};
+        // 3D Glass bezel stops
         D2D1_COLOR_F outerBezelTop{};
         D2D1_COLOR_F outerBezelMid{};
         D2D1_COLOR_F outerBezelBot{};
@@ -122,6 +121,7 @@ namespace winrings
         BYTE accR = 0, accG = 120, accB = 212;
         detail::ParseAccentHex(cfg.accentColor, accR, accG, accB);
         const bool isDefaultAccent = (accR == 0 && accG == 120 && accB == 212);
+        (void)isDefaultAccent;
 
         RingMaterialSpec m{};
         m.surfaceTexture = cfg.surfaceTexture;
@@ -164,7 +164,19 @@ namespace winrings
         m.tintB = baseB / 255.0f;
 
         // 2. Genuine per-texture optical parameters
-        if (cfg.surfaceTexture == SurfaceTexture::TaskbarGlass)
+        if (cfg.surfaceTexture == SurfaceTexture::PureMatte)
+        {
+            // Pure Matte Tint: zero blur, zero noise, clean controllable opacity
+            m.tintAlpha = 0.14f + g * 0.84f;
+            m.blurSigma = 0.0f;
+            m.saturation = 1.00f;
+            m.luminosityR = m.tintR;
+            m.luminosityG = m.tintG;
+            m.luminosityB = m.tintB;
+            m.luminosityAlpha = 0.0f;
+            m.noiseOpacity = 0.0f;
+        }
+        else // SurfaceTexture::TaskbarGlass
         {
             // Windows 11 Taskbar / HostBackdrop recipe: wide blur, vibrant wallpaper bleed, deep luminosity wash
             m.tintAlpha = 0.12f + g * 0.76f;
@@ -180,55 +192,10 @@ namespace winrings
                 : detail::LerpFloat(0.84f, 0.0f, (g - 0.70f) / 0.30f);
             m.noiseOpacity = (1.0f - g * 0.5f) * 0.010f;
         }
-        else if (cfg.surfaceTexture == SurfaceTexture::PureMatte)
-        {
-            // Pure Matte Tint: zero blur, zero noise, clean controllable opacity
-            m.tintAlpha = 0.14f + g * 0.84f;
-            m.blurSigma = 0.0f;
-            m.saturation = 1.00f;
-            m.luminosityR = m.tintR;
-            m.luminosityG = m.tintG;
-            m.luminosityB = m.tintB;
-            m.luminosityAlpha = 0.0f;
-            m.noiseOpacity = 0.0f;
-        }
-        else // SurfaceTexture::A4SAcrylic (Default — calibrated 1:1 to Windows 11 WCA ACCENT_ENABLE_ACRYLICBLURBEHIND)
-        {
-            m.tintAlpha = (g <= 0.5f)
-                ? detail::LerpFloat(0.08f, 128.0f / 255.0f, g / 0.5f)
-                : detail::LerpFloat(128.0f / 255.0f, 0.96f, (g - 0.5f) / 0.5f);
-            m.blurSigma = (g <= 0.5f)
-                ? detail::LerpFloat(18.0f, 30.0f, g / 0.5f)
-                : (std::max)(0.0f, 30.0f * (1.0f - std::pow((g - 0.5f) / 0.5f, 1.5f)));
-            m.saturation = detail::LerpFloat(1.30f, 1.00f, g);
-
-            if (cfg.useCustomSurfaceColor)
-            {
-                m.luminosityR = (std::min)(255.0f, baseR + 6.0f) / 255.0f;
-                m.luminosityG = (std::min)(255.0f, baseG + 6.0f) / 255.0f;
-                m.luminosityB = (std::min)(255.0f, baseB + 6.0f) / 255.0f;
-            }
-            else
-            {
-                const float lv = detail::LerpFloat(38.0f, 246.0f, t) / 255.0f;
-                m.luminosityR = lv;
-                m.luminosityG = lv;
-                m.luminosityB = lv;
-            }
-            const float peakLumA = detail::LerpFloat(0.90f, 0.88f, t);
-            m.luminosityAlpha = (g <= 0.5f)
-                ? detail::LerpFloat(0.24f, peakLumA, g / 0.5f)
-                : detail::LerpFloat(peakLumA, 0.0f, (g - 0.5f) / 0.5f);
-            m.noiseOpacity = (g <= 0.5f)
-                ? detail::LerpFloat(0.008f, 0.012f, g / 0.5f)
-                : detail::LerpFloat(0.012f, 0.0f, (g - 0.5f) / 0.5f);
-        }
 
         // 3. Accent, strokes, and 3D glass bezel tokens
         m.accent = detail::RgbaF(255, accR, accG, accB);
-        m.hoverRevealColor = (isDefaultAccent && !cfg.useCustomSurfaceColor && cfg.surfaceTexture == SurfaceTexture::A4SAcrylic)
-            ? detail::RgbaF(255, 52, 99, 141)
-            : m.accent;
+        m.hoverRevealColor = m.accent;
         m.accentColorRef = RGB(accR, accG, accB);
 
         if (cfg.useCustomSurfaceColor)
@@ -247,7 +214,6 @@ namespace winrings
             m.hoverRim = m.isLightText ? detail::RgbaF(110, 255, 255, 255) : detail::RgbaF(75, 0, 0, 0);
             m.sectorStroke = detail::RgbaF(230, accR, accG, accB);
 
-            m.edgeBridgeColor = D2D1_COLOR_F{ m.tintR, m.tintG, m.tintB, 0.90f };
             if (m.isLightText)
             {
                 const float hiR = (std::min)(1.0f, m.tintR * 0.5f + 0.5f);
@@ -272,7 +238,7 @@ namespace winrings
         }
         else
         {
-            // Approved A4S neutral dark/light strokes & 3D glass rims
+            // Neutral dark/light strokes & 3D glass rims
             const BYTE rimV = detail::LerpByteVal(62.0f, 184.0f, t);
             const BYTE rimB = detail::LerpByteVal(62.0f, 190.0f, t);
             m.ringStroke = detail::RgbaF(185, rimV, rimV, rimB);
@@ -287,10 +253,6 @@ namespace winrings
             m.slotSelectedFill = m.isLightText ? detail::RgbaF(37, 255, 255, 255) : detail::RgbaF(26, 0, 0, 0);
             m.hoverRim = m.isLightText ? detail::RgbaF(85, 255, 255, 255) : detail::RgbaF(55, 0, 0, 0);
             m.sectorStroke = detail::RgbaF(220, accR, accG, accB);
-
-            m.edgeBridgeColor = m.isLightText
-                ? D2D1_COLOR_F{ 34.0f / 255.0f, 34.0f / 255.0f, 36.0f / 255.0f, 0.90f }
-                : D2D1_COLOR_F{ 236.0f / 255.0f, 236.0f / 255.0f, 240.0f / 255.0f, 0.90f };
 
             m.outerBezelTop = m.isLightText
                 ? D2D1_COLOR_F{ 1.0f, 1.0f, 1.0f, 0.25f }

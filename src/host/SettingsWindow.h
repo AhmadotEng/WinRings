@@ -45,6 +45,7 @@ namespace winrings::host
         void OpenWindow(bool activate = true);
         void CloseWindow();
         void NotifyHostStatusChanged();
+        void NotifyConfigChangedOnDisk();
 
         bool HandleHostWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& outResult);
 

@@ -27,6 +27,9 @@ namespace winrings
 
     inline constexpr double kMinPipThumbnailScale = 0.70;
     inline constexpr double kMaxPipThumbnailScale = 1.50;
+    inline constexpr double kMinPipHoverZoomScale = 1.05;
+    inline constexpr double kMaxPipHoverZoomScale = 1.50;
+    inline constexpr double kDefaultPipHoverZoomScale = 1.25;
     inline constexpr double kBasePipSingleWidthDip = 192.0;
     inline constexpr double kBasePipSingleHeightDip = 128.0;
 
@@ -60,6 +63,28 @@ namespace winrings
         const double raw = kMinPipThumbnailScale + f * (kMaxPipThumbnailScale - kMinPipThumbnailScale);
         const double snapped = std::round(raw * 20.0) / 20.0;
         return std::clamp(snapped, kMinPipThumbnailScale, kMaxPipThumbnailScale);
+    }
+
+    inline double PipHoverZoomScaleToSliderFraction(double zoomScale) noexcept
+    {
+        const double s = std::clamp(zoomScale, kMinPipHoverZoomScale, kMaxPipHoverZoomScale);
+        return (s - kMinPipHoverZoomScale) / (kMaxPipHoverZoomScale - kMinPipHoverZoomScale);
+    }
+
+    // Converts a [0..1] slider fraction to hover zoom multiplier snapped to crisp 5% (0.05) increments.
+    inline double SliderFractionToPipHoverZoomScale(double frac) noexcept
+    {
+        const double f = std::clamp(frac, 0.0, 1.0);
+        const double raw = kMinPipHoverZoomScale + f * (kMaxPipHoverZoomScale - kMinPipHoverZoomScale);
+        const double snapped = std::round(raw * 20.0) / 20.0;
+        return std::clamp(snapped, kMinPipHoverZoomScale, kMaxPipHoverZoomScale);
+    }
+
+    inline double ResolveTargetPipHoverScale(bool hoverZoomEnabled, double hoverZoomScale) noexcept
+    {
+        if (!hoverZoomEnabled)
+            return 1.0;
+        return std::clamp(hoverZoomScale, kMinPipHoverZoomScale, kMaxPipHoverZoomScale);
     }
 
     inline constexpr bool IsUsableDwmThumbSourceSize(int srcW, int srcH) noexcept
@@ -195,11 +220,10 @@ namespace winrings
             baseH = 112.0;
         }
 
-        // Ensure even scaled cards fit comfortably between the ring clearance circle and the overlay canvas edge.
-        const double maxCardReach = (std::max)(96.0, overlaySizeDip * 0.5 - kEdgePad - (mainRingOuterR + kRingClear));
+        // True 1:1 scaled card dimensions; only compact in the fallback loop below if 1:1
+        // genuinely cannot fit inside the overlay canvas or monitor work area at this angle.
         const double rawW = baseW * s;
         const double rawH = baseH * s;
-        const double canvasCap = (rawW > maxCardReach) ? (maxCardReach / rawW) : 1.0;
 
         auto rectDistToCenter = [&](const RectD& rc) noexcept -> double {
             const double qx = std::clamp(centerX, rc.left, rc.Right());
@@ -389,8 +413,8 @@ namespace winrings
             return placed;
         };
 
-        // Try ideal scale first, then gently compact if needed for extreme counts / tight monitor edges.
-        const double scaleTiers[] = { canvasCap, canvasCap * 0.90, canvasCap * 0.80, canvasCap * 0.72 };
+        // Try exact 1:1 scale first, then gently compact ONLY if needed for extreme counts / tight monitor edges.
+        const double scaleTiers[] = { 1.0, 0.92, 0.84, 0.76, 0.68 };
         std::vector<PlacedCard> bestPlaced;
 
         for (double tier : scaleTiers)
@@ -465,6 +489,159 @@ namespace winrings
             rects.push_back(rc);
         }
         return rects;
+    }
+
+    // Computes the live visual & hit-test rects for PIP cards when one card is smoothly scaling up
+    // on hover (cardScales[i] in [1.0 .. 1.5]):
+    // - Expands the hovered card radially OUTWARD from the ring so its inner edge never overlaps the ring.
+    // - Clamps cleanly inside the overlay canvas & monitor work area so it never clips itself off.
+    // - Gently glides adjacent non-hovered PIP cards aside along the tangent when needed so zero cards
+    //   overlap each other or bleed live DWM thumbnails across a hovered card's glass header.
+    inline std::vector<RectD> ComputeExpandedPipCardRects(
+        const std::vector<RectD>& baseRects,
+        const std::vector<double>& cardScales,
+        int hoveredIndex,
+        double centerX,
+        double centerY,
+        double overlaySizeDip,
+        double mainRingOuterR,
+        const RectD& workAreaLocalDip)
+    {
+        std::vector<RectD> out = baseRects;
+        if (out.empty())
+            return out;
+
+        constexpr double kEdgePad = 8.0;
+        constexpr double kMinHoverGap = 8.0;
+        const double minX = (std::max)(kEdgePad, workAreaLocalDip.left + kEdgePad);
+        const double minY = (std::max)(kEdgePad, workAreaLocalDip.top + kEdgePad);
+        const double maxX = (std::min)(overlaySizeDip - kEdgePad, workAreaLocalDip.Right() - kEdgePad);
+        const double maxY = (std::min)(overlaySizeDip - kEdgePad, workAreaLocalDip.Bottom() - kEdgePad);
+
+        auto clampToBounds = [&](RectD rc) noexcept -> RectD {
+            const double availW = (std::max)(16.0, maxX - minX);
+            const double availH = (std::max)(16.0, maxY - minY);
+            if (rc.width > availW || rc.height > availH)
+            {
+                const double fit = (std::min)(availW / rc.width, availH / rc.height);
+                const double cx = rc.left + rc.width * 0.5;
+                const double cy = rc.top + rc.height * 0.5;
+                rc.width = std::round(rc.width * fit);
+                rc.height = std::round(rc.height * fit);
+                rc.left = cx - rc.width * 0.5;
+                rc.top = cy - rc.height * 0.5;
+            }
+            if (maxX - minX >= rc.width)
+                rc.left = std::clamp(rc.left, minX, maxX - rc.width);
+            else
+                rc.left = (minX + maxX - rc.width) * 0.5;
+
+            if (maxY - minY >= rc.height)
+                rc.top = std::clamp(rc.top, minY, maxY - rc.height);
+            else
+                rc.top = (minY + maxY - rc.height) * 0.5;
+
+            rc.left = std::round(rc.left);
+            rc.top = std::round(rc.top);
+            rc.width = std::round(rc.width);
+            rc.height = std::round(rc.height);
+            return rc;
+        };
+
+        auto rectDistToCenter = [&](const RectD& rc) noexcept -> double {
+            const double qx = std::clamp(centerX, rc.left, rc.Right());
+            const double qy = std::clamp(centerY, rc.top, rc.Bottom());
+            return std::hypot(qx - centerX, qy - centerY);
+        };
+
+        int primaryExpandedIdx = -1;
+        double maxScaleSeen = 1.001;
+
+        for (size_t i = 0; i < out.size(); ++i)
+        {
+            const double rawScale = (i < cardScales.size()) ? cardScales[i] : 1.0;
+            const double s = std::clamp(rawScale, 1.0, kMaxPipHoverZoomScale);
+            if (s <= 1.001)
+                continue;
+
+            if (static_cast<int>(i) == hoveredIndex || (primaryExpandedIdx < 0 && s > maxScaleSeen))
+            {
+                primaryExpandedIdx = static_cast<int>(i);
+                maxScaleSeen = s;
+            }
+
+            const RectD& base = baseRects[i];
+            const double baseCx = base.left + base.width * 0.5;
+            const double baseCy = base.top + base.height * 0.5;
+            const double vx = baseCx - centerX;
+            const double vy = baseCy - centerY;
+            const double vLen = std::hypot(vx, vy);
+            const double dirX = (vLen > 1e-4) ? (vx / vLen) : 0.0;
+            const double dirY = (vLen > 1e-4) ? (vy / vLen) : -1.0;
+
+            const double newW = std::round(base.width * s);
+            const double newH = std::round(base.height * s);
+            // Push center radially outward by half the projected radial growth so the inner edge stays anchored
+            // at the exact ring clearance curve instead of expanding backward into the ring.
+            const double radialShift = 0.5 * (std::abs(dirX) * (newW - base.width) + std::abs(dirY) * (newH - base.height));
+            const double newCx = baseCx + dirX * radialShift;
+            const double newCy = baseCy + dirY * radialShift;
+
+            out[i] = clampToBounds(RectD{ newCx - newW * 0.5, newCy - newH * 0.5, newW, newH });
+        }
+
+        // In multi-window PIP, gently nudge adjacent non-hovered cards aside so no two cards overlap.
+        if (out.size() > 1 && primaryExpandedIdx >= 0 && primaryExpandedIdx < static_cast<int>(out.size()))
+        {
+            const size_t pIdx = static_cast<size_t>(primaryExpandedIdx);
+            const RectD& hero = out[pIdx];
+            const double heroCx = hero.left + hero.width * 0.5;
+            const double heroCy = hero.top + hero.height * 0.5;
+
+            for (size_t i = 0; i < out.size(); ++i)
+            {
+                if (i == pIdx)
+                    continue;
+                RectD& nb = out[i];
+                const bool overlaps =
+                    !(hero.Right() + kMinHoverGap <= nb.left || nb.Right() + kMinHoverGap <= hero.left ||
+                      hero.Bottom() + kMinHoverGap <= nb.top || nb.Bottom() + kMinHoverGap <= hero.top);
+                if (!overlaps)
+                    continue;
+
+                const double nbCx = nb.left + nb.width * 0.5;
+                const double nbCy = nb.top + nb.height * 0.5;
+                const double penX = (hero.width * 0.5 + nb.width * 0.5 + kMinHoverGap) - std::abs(nbCx - heroCx);
+                const double penY = (hero.height * 0.5 + nb.height * 0.5 + kMinHoverGap) - std::abs(nbCy - heroCy);
+
+                RectD shifted = nb;
+                if (penX <= penY)
+                    shifted.left += (nbCx >= heroCx ? penX : -penX);
+                else
+                    shifted.top += (nbCy >= heroCy ? penY : -penY);
+
+                shifted = clampToBounds(shifted);
+                // Ensure nudged neighbor stays clear of the main ring too
+                if (rectDistToCenter(shifted) < mainRingOuterR + 8.0)
+                {
+                    const double sCx = shifted.left + shifted.width * 0.5;
+                    const double sCy = shifted.top + shifted.height * 0.5;
+                    const double rvx = sCx - centerX;
+                    const double rvy = sCy - centerY;
+                    const double rvLen = std::hypot(rvx, rvy);
+                    if (rvLen > 1e-4)
+                    {
+                        const double push = (mainRingOuterR + 10.0) - rectDistToCenter(shifted);
+                        shifted.left += (rvx / rvLen) * push;
+                        shifted.top += (rvy / rvLen) * push;
+                        shifted = clampToBounds(shifted);
+                    }
+                }
+                nb = shifted;
+            }
+        }
+
+        return out;
     }
 
     // Determines whether m_hwnd's SetWindowRgn must include the solid center/drag disk

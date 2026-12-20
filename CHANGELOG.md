@@ -2,6 +2,67 @@
 
 All notable changes to **WinRings** are documented in this file.
 
+## [v4.2.0] - 2026-12-20 (Release 4.2 — Orbital Mini-Ring Context Menu, Click-to-Hide, PIP Hover Zoom, MSIX AUMID Pinning, Fast Installer & Single-HWND Glass Cleanup)
+
+### Issues & Bug Fixes
+- **MSIX / Microsoft Store App Pinning & Missing Icons After Auto-Updates (`src/shell/WindowTracker.h/.cpp`, `src/shell/SlotModel.cpp`, `src/shared/SlotMatching.h`, `src/shell/AppIndex.h/.cpp`):**
+  - *Before:* Pinning a running MSIX/Store app (such as Codex or Snipping Tool) saved its versioned `WindowsApps\<Pkg>_<Version>\...\.exe` path, turning the icon into a single-letter fallback (`C`) and breaking launch whenever Windows updated the app.
+  - *After:* Extracts stable AUMIDs via `GetApplicationUserModelId` (`TryGetProcessAumid`) and saves pins as `shell:AppsFolder\<AUMID>` (`PreferredPinTargetForRunningApp`), auto-matches legacy `WindowsApps\` paths by PackageFamilyName (`ExtractWindowsAppsPackageFamilyFromPath`, `ResolveAumidForPackageFamily`, `DoesPinnedMsixMatchRunningAumid`), loads crisp icons directly from `shell:AppsFolder`, and resolves friendly names via `AppIndex::FindFriendlyNameForAumid`.
+- **Profile & Pin Sync Between Ring and Settings (`src/shared/WinRingsApi.h`, `src/shared/WinRingsDeltaIpc.h`, `src/shell/ShellController.cpp`, `src/host/WinRingsHost.cpp`, `src/host/SettingsWindow.h/.cpp`):**
+  - Fixed pins added, unpinned, or hidden on the Ring failing to persist across restarts or appear in an open Settings window by broadcasting `WINRINGS_DLL_STATUS_CONFIG_CHANGED` and merging on-disk updates cleanly via `SyncFromDisk()` / `MergeExternalConfigIntoSettings()`.
+- **Clicking WinRings Icon Failed to Open Settings & Startup Lag (`src/host/WinRingsHost.cpp`, `src/host/WinRingsHost.rc`, `src/host/winrings_app.ico`, `src/shared/SettingsLayoutMath.h`, `src/shell/AppIndex.cpp`, `src/shell/WindowTracker.cpp`):**
+  - Duplicate non-headless `WinRingsHost.exe` launches now forward straight to Settings (`ShouldForwardDuplicateHostLaunchToSettings`).
+  - Embedded a native `winrings_app.ico` application icon resource into `WinRingsHost.exe`.
+  - Eliminated UI stalls with executable friendly-name caching (`s_verNameCache`), bounded icon caches (`256` entries), and a `10 s` icon-miss TTL (`m_iconMissUntil`).
+- **First-Launch & Settings Windows Opening Behind Foreground Apps (`src/shared/WindowVisibilityMath.h`, `src/shell/SlotModel.cpp`, `src/shell/WindowTracker.h/.cpp`):**
+  - Added `AllowSetForegroundWindow` on launched PIDs and a 3.5-second `ArmLaunchForegroundPromotion()` / `ShouldPromoteNewlyCreatedWindowToForeground()` guard on `EVENT_OBJECT_SHOW` so newly opened windows always surface to the front.
+- **PIP Hover Scaling & Z-Order Glitches (`src/shared/PipLayoutMath.h`, `src/shell/DwmThumbPool.h/.cpp`, `src/shell/RingOverlay.cpp`):**
+  - Fixed hovered PIP thumbnails scaling smaller than their base preview or clipping behind neighboring cards (`ComputePipHoverExpandedRects`, `DwmThumbPool::ShowCard(..., bringToTop)`).
+- **Inner-Ring Sector Clicking & Missing Center Idle Dot (`src/shared/MouseSafetyMath.h`, `src/shell/RingOverlay.cpp`):**
+  - Restored full-interior ring disk clicking (`dist <= outerRadius + 2 DIP`) so clicking highlighted inner sector wedges activates the highlighted slot and center clicks work reliably, while keeping everything outside `outerRadius` strictly click-through.
+  - Restored the minimal `3.0 DIP` center idle dot (`tc.idleDotColor`) when no label or search pill is shown.
+- **Downloads / Folder Arc Icon Sizing, Framed `.zip` Icons & Scroll Order (`src/shared/IconScaleMath.h`, `src/shared/RadialMath.h`, `src/shell/SlotModel.cpp`, `src/shell/WindowTracker.cpp`, `src/shell/RingOverlay.cpp`):**
+  - Added `DetectFramedCenteredIconCrop()` / `DetectPaddedOrFramedIconCrop()` to strip Windows' framed legacy-icon moat around `.zip` and legacy file icons.
+  - Matched arc icon sizing to the main ring (`geom.iconSize * 0.92 * kIdleSlotScale`), mixed folders sequentially with files (newest to oldest), anchored a 6-icon arc directly adjacent to the cursor (`startAtBaseAngle = true`), and added mouse-wheel scrolling up to 64 items with lazy icon loading.
+- **Installer 20-Second Freeze During Silent Updates (`src/setup/WinRingsSetup.cpp`):**
+  - Replaced blocking `SendMessageTimeoutW` / redundant `--exit` child spawns with non-blocking `PostMessageW` and renamed locked `WinRingsShell.dll` to `.old` while Explorer remains alive so extraction, registry updates, and shortcuts finish before a single fast Explorer refresh.
+
+### Features Added
+- **Native In-Overlay Orbital Mini-Ring Context Menu (`src/shared/OrbitalMenuMath.h`, `src/shell/RingOverlay.h/.cpp`, `src/shell/ContextFlyout.h/.cpp`):**
+  - Right-clicking any ring icon opens a radial **Orbital Mini-Ring** directly around that icon for minimal mouse travel, shrinking the icon into a gapless inner halo, smoothly shifting neighboring icons aside, masking underlying ring lines with a high-opacity theme-matched ring, supporting directional proximity hover and instant right-click switching between icons, and using radial ring-avoiding placement (`ComputeContextFlyoutOriginPx`) for the center-menu flyout.
+- **Click Top App to Hide (`src/shared/WindowVisibilityMath.h`, `src/shell/WindowTracker.h/.cpp`, `src/shell/RingOverlay.cpp`):**
+  - Clicking an already-unobstructed top-layer app (`IsWindowUnobstructedOnTopLayer`, `ResolveRunningWindowClickAction`) toggles it minimized/hidden (`Shift+Click` still forces activation).
+- **Configurable PIP Expand-on-Hover (`src/shared/PipLayoutMath.h`, `src/shell/RingOverlay.cpp`):**
+  - Hovering any PIP window preview card smoothly expands it by the configured hover zoom multiplier (`105%–150%`, default `125%`) and raises it above neighboring thumbnails.
+
+### Settings & UI
+- **General Tab → Options (`src/host/SettingsWindow.cpp`, `src/shared/WinRingsConfig.h/.cpp`, `src/shared/WinRingsDeltaIpc.h`):** Added **`Click Top App to Hide`** (`clickActiveAppToMinimize`, default on).
+- **General Tab → PIP Window Size Stage:** Added **`Expand on Hover`** toggle (`pipHoverZoomEnabled`, default on) and **`105%–150%` Hover Zoom slider** (`pipHoverZoomScale`, default `125%`) with a live 1:1 hover-size preview badge (`Hover 125% · 240×160`).
+- **Appearance Tab → Surface Texture:** Streamlined from 3 cards to **2 wider, balanced cards** — **`Taskbar Glass`** (`Host Blur`, new default) and **`Matte Tint`** (`Zero Blur`).
+
+### Removed & Architecture Cleanup
+- **Removed `A4S Acrylic` Texture, Dual-HWND WCA Backdrop & Desktop Edge-Sampling Engine:**
+  - Deleted `src/shared/RingOutlineMath.h` (411 lines) and `TestRingOutlineMath()`.
+  - Removed `SurfaceTexture::A4SAcrylic`, `RingTheme::A4S` (renamed to `RingTheme::Default`), `WcaDualHwnd`, `WinRings.WcaBackdrop.v1`, `WcaBackdropWndProc`, `CreateWcaBackdropWindow`, `DestroyWcaBackdropWindow`, `UpdateWcaMaterial`, `UpdateWcaRegion`, the 20 Hz `BitBlt` background-sampling timer (`kBgSampleTimerId`, `RefreshOutlineBackgroundSamples`), all 6 polar/arc outline & bridge bitmap brushes, `edgeBridgeColor`, and `sealWcaRoundedRect` — removing `>1,800` lines of code and shrinking `WinRingsShell.dll` from `973,312` B to `928,256` B (`−45 KB`) and `WinRingsSetup.exe` from `1,147,904` B to `1,127,936` B (`−20 KB`).
+  - Legacy `config.json` files specifying `"surfaceTexture": "A4SAcrylic"` or `"A4S"` auto-migrate cleanly to `TaskbarGlass` on load.
+- **Removed Top Open-Windows List on Slot Right-Click:** Replaced by streamlined per-icon actions in the Orbital Mini-Ring.
+
+---
+
+## [v4.1.0] - 2026-12-02 (Release 4.1 — Curved PIP Previews, Crisp High-DPI Icons, Redesigned General Tab & Native LZMS Installer)
+
+### Added
+- **Concentric Curved Multi-Window PIP Previews (`src/shared/PipLayoutMath.h`, `src/shell/DwmThumbPool.h/.cpp`):** On-demand `DwmThumbPool` (zero idle HWNDs), exact radial center-line alignment (`Ring Center -> Hovered Icon -> PIP Center`), symmetric curved fan for 2–9 windows at `14 DIP` clearance, and a top-right close (`×`) button on every preview card.
+- **Crisp High-DPI Icon Pipeline (`src/shared/IconScaleMath.h`, `src/shell/WindowTracker.cpp`, `src/shell/RingOverlay.cpp`):** `128×128` `IShellItemImageFactory` / `256×256` `SHIL_JUMBO` extraction, top-left legacy icon crop detection, multi-frame `.ico` best-resolution selection, Direct2D `HIGH_QUALITY_CUBIC` rendering, and physical pixel snapping.
+- **Redesigned General Tab (`src/host/SettingsWindow.cpp`):** Two-column layout with Shortcuts + hover conflict badges, Active Behavior `Hold | Toggle` switch, Options card, and live 1:1 DIP PIP Window Size preview (`70%–150%` slider).
+- **Modern Native Windows Installer (`src/setup/WinRingsSetup.cpp`, `src/shared/SetupPlanMath.h`):** Per-Monitor V2 Direct2D dark Fluent UI, native LZMS payload compression with SHA-256 verification, standard `%LOCALAPPDATA%\Programs\WinRings` install path, legacy `v1.0.0.0` cleanup, and self-deleting uninstaller.
+
+### Bug Fixes
+- Fixed off-ring mouse stealing across Windows builds with hardware `VK_RBUTTON` chord verification, strict geometric hit-testing (`src/shared/MouseSafetyMath.h`), and resolved the `WM_LBUTTONUP` / `WM_CAPTURECHANGED` capture race that dropped icon clicks.
+- Fixed stale/blank PIP previews, hover-zoom self-clipping, bottom-of-screen clipping, and sliced icons during drag-to-reorder.
+
+---
+
 ## [v4.0.0] - 2026-11-26 (Release 4.0 — Unified Native App, Rebuilt Handy-Style Settings UI & Cross-Process Hit-Region Engine)
 
 ### Added & Redesigned

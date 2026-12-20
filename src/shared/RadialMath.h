@@ -163,7 +163,8 @@ namespace winrings
         double itemSizeDip = 40.0,
         double clearanceDip = 12.0,
         double maxSpanRad = 4.01426,
-        bool alternatingFromCenter = false)
+        bool alternatingFromCenter = false,
+        bool startAtBaseAngle = false)
     {
         IconArcLayout out{};
         const int count = std::clamp(itemCount, 0, 12);
@@ -212,7 +213,9 @@ namespace winrings
                 else
                     slotIdx = (i % 2 == 1) ? (mid - (i + 1) / 2) : (mid + i / 2);
             }
-            const double delta = (static_cast<double>(slotIdx) - static_cast<double>(count - 1) * 0.5) * step;
+            const double delta = startAtBaseAngle
+                ? (static_cast<double>(slotIdx) * step)
+                : ((static_cast<double>(slotIdx) - static_cast<double>(count - 1) * 0.5) * step);
             if (i == 0 || delta < minDelta) minDelta = delta;
             if (i == 0 || delta > maxDelta) maxDelta = delta;
 
@@ -246,6 +249,16 @@ namespace winrings
         return ComputeIconArcLayout(
             centerX, centerY, baseAngleRad, mainOuterR,
             itemCount, badgeSizeDip, 12.0, 4.01426, alternatingFromCenter).rects;
+    }
+
+    inline int StepScrollWindowOffset(int currentOffset, int totalItems, int visibleCount, int wheelDelta) noexcept
+    {
+        const int maxOffset = (std::max)(0, totalItems - (std::max)(1, visibleCount));
+        if (maxOffset <= 0 || wheelDelta == 0)
+            return std::clamp(currentOffset, 0, maxOffset);
+        // Wheel down (negative) scrolls forward toward older items; wheel up (positive) scrolls back to newest.
+        const int step = (wheelDelta < 0) ? 1 : -1;
+        return std::clamp(currentOffset + step, 0, maxOffset);
     }
 
     inline std::vector<RectD> ComputeWindowOuterArcRects(

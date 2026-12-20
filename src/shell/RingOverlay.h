@@ -14,11 +14,12 @@
 #include <vector>
 
 #include "../shared/MouseSafetyMath.h"
+#include "../shared/OrbitalMenuMath.h"
 #include "../shared/PipLayoutMath.h"
 #include "../shared/RadialMath.h"
-#include "../shared/RingOutlineMath.h"
 #include "../shared/WinRingsConfig.h"
 #include "AcrylicBackdrop.h"
+#include "ContextFlyout.h"
 #include "DropTarget.h"
 #include "DwmThumbPool.h"
 #include "SlotModel.h"
@@ -93,7 +94,8 @@ namespace winrings
             None,
             CenterDeadzone,
             RingSlot,
-            SubmenuCard
+            SubmenuCard,
+            OrbitalItem
         };
 
         struct RankedMatch
@@ -108,7 +110,6 @@ namespace winrings
         enum class ActiveBackdropBackend
         {
             None,
-            WcaDualHwnd,
             TaskbarComposition,
             MatteDComp
         };
@@ -116,15 +117,8 @@ namespace winrings
         using ThemeColors = RingMaterialSpec;
 
         static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
-        static LRESULT CALLBACK WcaBackdropWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
         LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
 
-        bool CreateWcaBackdropWindow();
-        void DestroyWcaBackdropWindow();
-        void UpdateWcaMaterial(const ThemeColors& tc);
-        void UpdateWcaRegion(float dpiScale, float openScale, float outerR, float holeR,
-            bool hasCurvedArc, bool hasQuery, const D2D1_ROUNDED_RECT& searchPill,
-            bool hasSummary, const D2D1_ROUNDED_RECT& centerPill);
         bool EnsureDCompPipeline();
         void ReleaseDCompPipeline();
         bool SyncBackdropBackend(SurfaceTexture desired, const SwitcherConfig& effectiveCfg);
@@ -133,14 +127,6 @@ namespace winrings
         void ReleaseGraphicsDevices();
         bool EnsureSwapChainSize(int widthPx, int heightPx);
         void EnsureNoiseBrush();
-        void ReleaseOutlineCaptureResources() noexcept;
-        bool EnsureOutlineCaptureSurface(int widthPx, int heightPx) noexcept;
-        bool EnsureOutlineBitmapBrushes();
-        bool EnsureArcOutlineBitmapBrushes();
-        bool UpdateOutlineBrushTexture(ID2D1Bitmap1* bmp, const std::vector<OutlineRgb>& samples, OutlineRgb ringTint);
-        bool UpdateBridgeBrushTexture(ID2D1Bitmap1* bmp, const std::vector<OutlineRgb>& samples, OutlineRgb ringTint, float tintAlpha);
-        bool UpdateArcBrushTextures(const std::vector<OutlineRgb>& gridSamples, OutlineRgb ringTint, float tintAlpha);
-        bool RefreshOutlineBackgroundSamples(bool force, const ThemeColors* overrideTc = nullptr);
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> GetOrCreateD2DBitmap(IWICBitmapSource* wicSource);
 
         RingGeometry ActiveGeometry() const noexcept;
@@ -152,6 +138,7 @@ namespace winrings
         bool SlotHasSubmenuItems(const RingSlot& slot) const noexcept;
         void OpenSubmenuForSlot(int slotIndex, PointD originDip);
         void ClearSubmenu();
+        void RefreshActiveSubmenuCardRects();
         int HitTestSubmenu(PointD localDip) const noexcept;
         void CloseSubmenuWindowAt(int subIndex);
         RectD ComputeWorkAreaLocalDip() const noexcept;
@@ -162,6 +149,9 @@ namespace winrings
         void DrawCurvedArcTrack(ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc, float dpiScale, bool paintFill, bool paintNoise);
         void Render();
         void ActivateSlotOrWindow(const RingSlot* slot, const WindowEntry* win, bool shiftHeld);
+        void OpenOrbitalMenuForSlot(int slotIndex);
+        void CloseOrbitalMenu(bool immediate);
+        void ExecuteSlotContextCommand(UINT cmd, const RingSlot& actionSlot, bool isSearchSlot);
         void ShowContextMenuAt(POINT screenPt);
         std::wstring BuildFilterSummary() const;
 
@@ -187,15 +177,7 @@ namespace winrings
         std::wstring m_activeProfileId = L"default";
 
         HWND m_hwnd = nullptr;
-        HWND m_wcaBackdropHwnd = nullptr;
         bool m_classRegistered = false;
-        bool m_wcaClassRegistered = false;
-        bool m_bufferedPaintInit = false;
-        bool m_wcaBackdropActive = false;
-        int m_lastWcaState = -1;
-        DWORD m_lastWcaGradColor = 0;
-        int m_lastWcaDark = -1;
-        uint64_t m_lastWcaRegionHash = 0;
         RingDropTarget* m_dropTarget = nullptr;
         DwmThumbPool m_thumbPool;
 
@@ -222,38 +204,6 @@ namespace winrings
         ActiveBackdropBackend m_activeBackend = ActiveBackdropBackend::None;
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_noiseBitmap;
         Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_noiseBrush;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_outerOutlineBitmap;
-        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_outerOutlineBrush;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_innerOutlineBitmap;
-        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_innerOutlineBrush;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_outerBridgeBitmap;
-        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_outerBridgeBrush;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_innerBridgeBitmap;
-        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_innerBridgeBrush;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_arcOutlineBitmap;
-        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_arcOutlineBrush;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_arcBridgeBitmap;
-        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_arcBridgeBrush;
-        HDC m_bgSampleDc = nullptr;
-        HBITMAP m_bgSampleDib = nullptr;
-        HBITMAP m_bgSampleOldBmp = nullptr;
-        uint32_t* m_bgSampleBits = nullptr;
-        int m_bgSampleWidthPx = 0;
-        int m_bgSampleHeightPx = 0;
-        std::vector<OutlineRgb> m_outerBgSamples;
-        std::vector<OutlineRgb> m_innerBgSamples;
-        std::vector<OutlineRgb> m_arcBgSamples;
-        std::vector<uint8_t> m_outlineTexScratch;
-        uint64_t m_outerOutlineHash = 0;
-        uint64_t m_innerOutlineHash = 0;
-        uint64_t m_outerBridgeHash = 0;
-        uint64_t m_innerBridgeHash = 0;
-        uint64_t m_arcOutlineHash = 0;
-        D2D1_RECT_F m_arcBrushRectDip{};
-        bool m_hasValidBgSamples = false;
-        bool m_hasValidArcBgSamples = false;
-        int64_t m_lastBgSampleQpc = 0;
-        bool m_bgSampleTimerRunning = false;
         D2D1_RECT_F m_lastCenterPillRectDip{};
         bool m_lastHasCenterPill = false;
         D2D1_RECT_F m_lastSearchPillRectDip{};
@@ -275,12 +225,14 @@ namespace winrings
         bool m_submenuHasArcTrack = false;
         IconArcLayout m_submenuArcLayout{};
         std::vector<SubmenuCard> m_submenuCards;
+        std::vector<RectD> m_submenuBaseCardRects;
         std::vector<RectD> m_submenuCardRects;
 
         double m_dpiScale = 1.0;
         PointD m_centerScreenPhysical{};
         int m_selectedIndex = -1;
         int m_expandedSlotIndex = -1;
+        int m_folderScrollOffset = 0;
         int m_selectedSubIndex = -1;
         int m_hoveredCloseSubIndex = -1;
         bool m_pressOnCloseButton = false;
@@ -302,6 +254,15 @@ namespace winrings
         bool m_contextMenuOpen = false;
         bool m_pendingContextMenu = false;
         POINT m_pendingContextMenuPt{};
+        bool m_orbitalOpen = false;
+        int m_orbitalSlotIndex = -1;
+        int m_orbitalClosingSlotIndex = -1;
+        int m_orbitalHoveredIndex = -1;
+        int m_orbitalPressedIndex = -1;
+        double m_orbitalProgress = 0.0;
+        OrbitalMenuGeometry m_orbitalGeom{};
+        std::vector<ContextFlyoutItem> m_orbitalItems;
+        RingSlot m_orbitalTargetSlot{};
         bool m_modalDialogOpen = false;
         bool m_dragActive = false;
         bool m_dragOverCenter = false;

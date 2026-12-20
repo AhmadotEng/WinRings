@@ -348,38 +348,21 @@ namespace
 
     void StopRunningWinRingsHost(const std::wstring& installDir)
     {
-        const UINT wakeMsg = RegisterWindowMessageW(L"WinRings.Tray.Wake.v1");
-        if (wakeMsg)
+        (void)installDir;
+        if (const UINT wakeMsg = RegisterWindowMessageW(L"WinRings.Tray.Wake.v1"))
         {
             if (HWND trayHwnd = FindWindowW(L"WinRings.Tray.Window.v1", nullptr))
-                SendMessageTimeoutW(trayHwnd, wakeMsg, 2, 0, SMTO_ABORTIFHUNG, 1200, nullptr);
+                PostMessageW(trayHwnd, wakeMsg, 2, 0);
         }
 
         if (const UINT ctrlMsg = RegisterWindowMessageW(WINRINGS_HOST_CONTROL_MESSAGE_W))
         {
             if (HWND hostHwnd = FindWindowW(WINRINGS_HOST_WINDOW_CLASS_W, WINRINGS_HOST_WINDOW_TITLE_W))
-                SendMessageTimeoutW(hostHwnd, ctrlMsg, 2 /* WINRINGS_HOST_CTRL_EXIT */, 0, SMTO_ABORTIFHUNG, 2000, nullptr);
-        }
-
-        const std::wstring hostExe = installDir + L"\\" + WINRINGS_HOST_FILENAME_W;
-        if (FileExists(hostExe))
-        {
-            STARTUPINFOW si{ sizeof(si) };
-            PROCESS_INFORMATION pi{};
-            std::wstring cmd = L"\"" + hostExe + L"\" --exit";
-            std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-            buf.push_back(L'\0');
-            if (CreateProcessW(hostExe.c_str(), buf.data(), nullptr, nullptr, FALSE,
-                CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-            {
-                WaitForSingleObject(pi.hProcess, 3500);
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-            }
+                PostMessageW(hostHwnd, ctrlMsg, 2 /* WINRINGS_HOST_CTRL_EXIT */, 0);
         }
 
         bool anyRemaining = false;
-        for (int attempt = 0; attempt < 10; ++attempt)
+        for (int attempt = 0; attempt < 15; ++attempt)
         {
             anyRemaining = false;
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -399,7 +382,7 @@ namespace
             }
             if (!anyRemaining)
                 break;
-            Sleep(180);
+            Sleep(40);
         }
 
         if (anyRemaining)
@@ -419,7 +402,7 @@ namespace
                         if (HANDLE proc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID))
                         {
                             TerminateProcess(proc, 0);
-                            WaitForSingleObject(proc, 1500);
+                            WaitForSingleObject(proc, 500);
                             CloseHandle(proc);
                         }
                     }
@@ -448,22 +431,21 @@ namespace
             if (HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid))
             {
                 TerminateProcess(p, 0);
-                WaitForSingleObject(p, 2500);
+                WaitForSingleObject(p, 1000);
                 CloseHandle(p);
             }
         }
-        Sleep(700);
 
-        // Ensure Explorer came back (if Windows Shell auto-restart is disabled, launch it explicitly)
+        // Briefly check whether Windows Shell auto-restarted; otherwise launch immediately.
         bool explorerRunning = false;
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 5; ++i)
         {
             if (FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr)
             {
                 explorerRunning = true;
                 break;
             }
-            Sleep(200);
+            Sleep(50);
         }
         if (!explorerRunning)
         {
@@ -484,7 +466,7 @@ namespace
             {
                 if (FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr)
                     break;
-                Sleep(200);
+                Sleep(100);
             }
         }
     }
@@ -740,13 +722,8 @@ namespace
         StopRunningWinRingsHost(installDir);
 
         const bool dllLoaded = IsWinRingsShellLoadedInExplorer();
-        if (dllLoaded && req.restartExplorerIfLoaded)
-        {
-            emit(24, L"Refreshing Windows Explorer to unload previous version\u2026");
-            RestartExplorerCleanly();
-        }
 
-        emit(38, L"Preparing installation folder\u2026");
+        emit(24, L"Preparing installation folder\u2026");
         const int dirRes = SHCreateDirectoryExW(nullptr, installDir.c_str(), nullptr);
         if (dirRes != ERROR_SUCCESS && dirRes != ERROR_ALREADY_EXISTS && dirRes != ERROR_FILE_EXISTS && !DirExists(installDir))
         {
@@ -754,26 +731,49 @@ namespace
             return false;
         }
 
+        // Rename any in-use WinRingsShell.dll aside while Explorer is still running so extraction,
+        // registry updates, and COM shortcut creation never stall against a dead shell.
+        const std::wstring shellDllPath = installDir + L"\\" + WINRINGS_SHELL_FILENAME_W;
+        std::wstring movedOldDllPath;
+        if (FileExists(shellDllPath))
+        {
+            const std::wstring candidateOld = shellDllPath + L".old";
+            if (MoveFileExW(shellDllPath.c_str(), candidateOld.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                movedOldDllPath = candidateOld;
+            }
+            else if (dllLoaded)
+            {
+                const std::wstring uniqueOld = shellDllPath + L".old." + std::to_wstring(GetTickCount64());
+                if (MoveFileExW(shellDllPath.c_str(), uniqueOld.c_str(), MOVEFILE_REPLACE_EXISTING))
+                    movedOldDllPath = uniqueOld;
+            }
+        }
+
         std::wstring err;
-        emit(52, L"Decompressing & verifying WinRingsHost.exe\u2026");
+        emit(42, L"Decompressing & verifying WinRingsHost.exe\u2026");
         if (!ExtractVerifiedLzmsPayload(req.instance, IDR_PAYLOAD_HOST, kHashWinRingsHost,
                 installDir + L"\\" + WINRINGS_HOST_FILENAME_W, err))
         {
+            if (!movedOldDllPath.empty() && !FileExists(shellDllPath))
+                MoveFileExW(movedOldDllPath.c_str(), shellDllPath.c_str(), MOVEFILE_REPLACE_EXISTING);
             outMessage = err;
             return false;
         }
 
-        emit(68, L"Decompressing & verifying WinRingsShell.dll\u2026");
+        emit(58, L"Decompressing & verifying WinRingsShell.dll\u2026");
         if (!ExtractVerifiedLzmsPayload(req.instance, IDR_PAYLOAD_SHELL, kHashWinRingsShell,
-                installDir + L"\\" + WINRINGS_SHELL_FILENAME_W, err))
+                shellDllPath, err))
         {
+            if (!movedOldDllPath.empty() && !FileExists(shellDllPath))
+                MoveFileExW(movedOldDllPath.c_str(), shellDllPath.c_str(), MOVEFILE_REPLACE_EXISTING);
             outMessage = err;
             return false;
         }
 
         DeleteFileW((installDir + L"\\" + kLegacyToolsFilename).c_str());
 
-        emit(80, L"Installing uninstaller & cleaning old v1 folders\u2026");
+        emit(72, L"Installing uninstaller & cleaning old v1 folders\u2026");
         uint64_t totalBytes = kSizeWinRingsHost + kSizeWinRingsShell;
         const std::wstring selfPath = GetSelfExePath();
         const std::wstring installedSetup = installDir + L"\\" + WINRINGS_SETUP_FILENAME_W;
@@ -788,7 +788,7 @@ namespace
         bool legacyReboot = false;
         CleanLegacyV1Installs(installDir, legacyReboot);
 
-        emit(90, L"Registering WinRings with Windows & creating shortcuts\u2026");
+        emit(84, L"Registering WinRings with Windows & creating shortcuts\u2026");
         WriteWindowsRegistration(installDir, req.addStartup, totalBytes);
         RegDeleteTreeW(HKEY_CURRENT_USER, WINRINGS_HOST_SAFETY_REGISTRY_W);
 
@@ -805,6 +805,14 @@ namespace
             else
                 DeleteFileW(dtLink.c_str());
         }
+
+        if (dllLoaded && req.restartExplorerIfLoaded)
+        {
+            emit(92, L"Refreshing Windows Explorer to activate updated shell DLL\u2026");
+            RestartExplorerCleanly();
+        }
+        if (!movedOldDllPath.empty() && !DeleteFileW(movedOldDllPath.c_str()))
+            MoveFileExW(movedOldDllPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 
         if (req.launchAfter)
         {

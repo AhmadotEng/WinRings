@@ -130,6 +130,80 @@ namespace winrings
         return out;
     }
 
+    // Detects the Windows IShellItemImageFactory legacy-icon artifact where a small 32x32 or 48x48
+    // icon (such as .zip or legacy file-type icons) sits centered inside a large transparent moat
+    // framed by a thin outer border, returning a tight square crop excluding the frame.
+    inline IconCropBox DetectFramedCenteredIconCrop(
+        const uint8_t* pbgraPixels,
+        int width,
+        int height,
+        int strideBytes) noexcept
+    {
+        IconCropBox out{ 0, 0, width, height, false };
+        if (!pbgraPixels || width < 64 || height < 64 || strideBytes < width * 4)
+            return out;
+
+        constexpr int kBorderSkip = 3;
+        int iMinX = width;
+        int iMinY = height;
+        int iMaxX = -1;
+        int iMaxY = -1;
+
+        for (int y = kBorderSkip; y < height - kBorderSkip; ++y)
+        {
+            const uint8_t* row = pbgraPixels + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
+            for (int x = kBorderSkip; x < width - kBorderSkip; ++x)
+            {
+                if (row[static_cast<size_t>(x) * 4u + 3u] > 16u)
+                {
+                    if (x < iMinX) iMinX = x;
+                    if (y < iMinY) iMinY = y;
+                    if (x > iMaxX) iMaxX = x;
+                    if (y > iMaxY) iMaxY = y;
+                }
+            }
+        }
+
+        if (iMaxX < iMinX || iMaxY < iMinY)
+            return out;
+
+        // Require a transparent moat separating the interior icon from the outer frame border.
+        if (iMinX < 10 || iMinY < 10 || iMaxX > width - 11 || iMaxY > height - 11)
+            return out;
+
+        const int contentW = iMaxX - iMinX + 1;
+        const int contentH = iMaxY - iMinY + 1;
+        if (contentW < 8 || contentH < 8)
+            return out;
+        if (contentW > (width * 58) / 100 || contentH > (height * 58) / 100)
+            return out;
+
+        const int side = (std::min)((std::min)(width, height), (std::max)(contentW, contentH) + 4);
+        const int cx = (iMinX + iMaxX + 1) / 2;
+        const int cy = (iMinY + iMaxY + 1) / 2;
+        int x0 = std::clamp(cx - side / 2, 0, width - side);
+        int y0 = std::clamp(cy - side / 2, 0, height - side);
+
+        out.x = x0;
+        out.y = y0;
+        out.width = side;
+        out.height = side;
+        out.needsCrop = true;
+        return out;
+    }
+
+    inline IconCropBox DetectPaddedOrFramedIconCrop(
+        const uint8_t* pbgraPixels,
+        int width,
+        int height,
+        int strideBytes) noexcept
+    {
+        const IconCropBox tl = DetectTopLeftPaddedIconCrop(pbgraPixels, width, height, strideBytes);
+        if (tl.needsCrop)
+            return tl;
+        return DetectFramedCenteredIconCrop(pbgraPixels, width, height, strideBytes);
+    }
+
     inline bool IsGenericWindowHostExe(const std::wstring& exeFileName) noexcept
     {
         if (exeFileName.empty())

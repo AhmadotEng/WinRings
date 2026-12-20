@@ -22,7 +22,7 @@ Concrete feature ideas, UX polish opportunities, and structural refactors to exp
 ## B. Visual & Settings Polish *(Core v3.1 Items Landed)*
 
 1. **Saved Custom Presets & Profile Editor in Tray Flyout:**
-   - Surface texture (`A4SAcrylic` / `TaskbarGlass` / `PureMatte`), arbitrary surface/accent color pickers (`ChooseColorW`), Windows `AppsUseLightTheme` + DWM `AccentColor` Auto-Sync, and Ring right-click `Rename Pin...` / `Custom Icon...` landed in v3.1; next add saved multi-preset snapshots and per-profile slot editing.
+   - Surface texture (`TaskbarGlass` / `PureMatte`), arbitrary surface/accent color pickers (`ChooseColorW`), Windows `AppsUseLightTheme` + DWM `AccentColor` Auto-Sync, and Ring right-click `Rename Pin...` / `Custom Icon...` landed in v3.1; next add saved multi-preset snapshots and per-profile slot editing.
 2. **Smoother Physics for Slot Reordering & Animated Submenu Fan-Out:**
    - Add interpolated angular animation (`StepAnimations`) when surrounding slots slide apart during live drag-to-reorder instead of instant snap shifts, while keeping initial ring opening `disableOpeningAnimation` instant (`frame 0`) by default.
 3. **Mixed-DPI Per-Monitor Live Transitions:**
@@ -34,7 +34,6 @@ Concrete feature ideas, UX polish opportunities, and structural refactors to exp
 
 1. **Decompose `RingOverlay.cpp` (`~3,500` lines):**
    - Split cleanly into focused responsibilities inside `src/shell/`:
-     - `WcaBackdropWindow.h/.cpp` — Back HWND lifecycle, WCA attributes, `1.0 px`-inset hash-gated `SetWindowRgn`.
      - `RingRenderer.h/.cpp` — Swap chains, D2D1 geometries, 3D glass bezel gradients, slot/search/pill drawing.
      - `SubmenuController` / `DragReorderController` — Outer arc layout, `StartFileDragOut`, spring-load state, and reorder state.
 2. **Incremental `AppIndex` Refresh (`ReadDirectoryChangesW`):**
@@ -42,7 +41,7 @@ Concrete feature ideas, UX polish opportunities, and structural refactors to exp
 3. **Icon Cache Lifecycle & Favicon Cleanup (`%APPDATA%\WinRings\icons\`):**
    - Prune unreferenced cached favicons cleanly when a Website pin is removed.
 4. **Automated Visual Sanity Check Script:**
-   - Extend `tools/` with a headless `--preview` screenshot check (launching `--preview`, verifying `WinRings.Overlay.v1` + `WinRings.WcaBackdrop.v1` Z-order lock & `COMPLEXREGION`, capturing via `PrintWindow` across `A4SAcrylic`, `TaskbarGlass`, and `PureMatte`).
+   - Extend `tools/` with a headless `--preview` screenshot check (launching `--preview`, verifying `WinRings.Overlay.v1` `COMPLEXREGION`, capturing via `PrintWindow` across `TaskbarGlass` and `PureMatte`).
 
 ---
 

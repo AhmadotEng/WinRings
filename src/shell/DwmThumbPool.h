@@ -36,7 +36,8 @@ namespace winrings
             int widthPx,
             int heightPx,
             COLORREF backdropColor,
-            BYTE opacity = 255);
+            BYTE opacity = 255,
+            bool bringToTop = false);
 
         void HideCard(size_t slotIndex);
         void HideAll();
@@ -53,6 +54,11 @@ namespace winrings
             int topPx = 0;
             int widthPx = 0;
             int heightPx = 0;
+            int fitLeft = 0;
+            int fitTop = 0;
+            int fitRight = 0;
+            int fitBottom = 0;
+            BYTE opacity = 255;
             bool visible = false;
         };
 
