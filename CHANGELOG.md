@@ -2,7 +2,7 @@
 
 All notable changes to **WinRings** are documented in this file.
 
-## [v4.2.0] - 2026-12-20 (Release 4.2 — Orbital Mini-Ring Context Menu, Click-to-Hide, PIP Hover Zoom, MSIX AUMID Pinning, Fast Installer & Single-HWND Glass Cleanup)
+## [v4.2] - 2026-12-20 (Release 4.2 — Orbital Mini-Ring Context Menu, Click-to-Hide, PIP Hover Zoom, MSIX AUMID Pinning, Fast Installer & Single-HWND Glass Cleanup)
 
 ### Issues & Bug Fixes
 - **MSIX / Microsoft Store App Pinning & Missing Icons After Auto-Updates (`src/shell/WindowTracker.h/.cpp`, `src/shell/SlotModel.cpp`, `src/shared/SlotMatching.h`, `src/shell/AppIndex.h/.cpp`):**

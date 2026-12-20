@@ -115,7 +115,7 @@ These built-in workflows are easy to miss at first glance:
 
 ## Active Architecture & Binaries
 
-WinRings v4.2.0 runs with just **2 runtime binaries** plus a single-file installer (all pure native C++17 `x64`, static `/MT`, zero `.NET`/CLR):
+WinRings v4.2 runs with just **2 runtime binaries** plus a single-file installer (all pure native C++17 `x64`, static `/MT`, zero `.NET`/CLR):
 
 ```mermaid
 flowchart LR
@@ -210,7 +210,7 @@ Verifies x64 PE headers, zero CLR imports, `WinRingsShell.dll` exports, `--versi
 - **[docs/INTERACTION_AND_MATH.md](docs/INTERACTION_AND_MATH.md)** — `InputEngine` triggers, click-vs-drag, `RadialMath.h` corridors/arcs, drag-and-drop workflows, spring-loading, reorder math, and 4-tier search.
 - **[docs/BUILDING_AND_TESTING.md](docs/BUILDING_AND_TESTING.md)** — MSVC x64 build pipeline, 5 verification gates, safe `--preview`/`--open` testing, and `shell_diag.log` diagnostics.
 - **[docs/ROADMAP_AND_IDEAS.md](docs/ROADMAP_AND_IDEAS.md)** — Roadmap and architecture ideas for WinRings v4.1+.
-- **[CHANGELOG.md](CHANGELOG.md)** — Complete release history (`v1.0.0` through `v4.2.0`).
+- **[CHANGELOG.md](CHANGELOG.md)** — Complete release history (`v1.0.0` through `v4.2`).
 
 ---
 
