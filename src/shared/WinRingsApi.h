@@ -6,7 +6,7 @@
 #include "WinRingsIdentity.h"
 
 #define WINRINGS_ABI_VERSION      UINT32_C(0x00010000)
-#define WINRINGS_PRODUCT_VERSION  UINT32_C(0x00040100)
+#define WINRINGS_PRODUCT_VERSION  UINT32_C(0x00050000)
 
 enum WinRingsDllStatus : UINT32
 {
@@ -24,7 +24,6 @@ enum WinRingsCommand : UINT32
     WINRINGS_CMD_REFRESH_INPUT     = 4,
     WINRINGS_CMD_RELOAD_CONFIG     = 5,
     WINRINGS_CMD_QUERY_SHELL_STATE = 7,
-    WINRINGS_CMD_REATTACH          = 0xFFFF,
 };
 
 // Bitmask returned by WINRINGS_CMD_QUERY_SHELL_STATE
@@ -40,7 +39,6 @@ enum WinRingsHostControl : UINT32
     WINRINGS_HOST_CTRL_EXIT          = 2,
     WINRINGS_HOST_CTRL_STATUS        = 3,
     WINRINGS_HOST_CTRL_RELOAD        = 4,
-    WINRINGS_HOST_CTRL_RESET_SAFETY  = 5,
     WINRINGS_HOST_CTRL_QUERY_DETAILS = 7,
     WINRINGS_HOST_CTRL_SET_PAUSED    = 8,
     WINRINGS_HOST_CTRL_OPEN_UI       = 9,
@@ -48,15 +46,14 @@ enum WinRingsHostControl : UINT32
 
 enum WinRingsHostStatus : UINT32
 {
-    WINRINGS_HOST_STATUS_STARTING        = 1,
-    WINRINGS_HOST_STATUS_INJECTING       = 2,
-    WINRINGS_HOST_STATUS_READY           = 3,
-    WINRINGS_HOST_STATUS_FAILED          = 4,
-    WINRINGS_HOST_STATUS_STOPPING        = 5,
-    WINRINGS_HOST_STATUS_SAFETY_DISABLED = 6,
+    WINRINGS_HOST_STATUS_STARTING = 1,
+    WINRINGS_HOST_STATUS_READY    = 3,
+    WINRINGS_HOST_STATUS_FAILED   = 4,
+    WINRINGS_HOST_STATUS_STOPPING = 5,
 };
 
 typedef BOOL (WINAPI *WinRingsRequestShutdownFn)(HWND controlWindow);
+typedef BOOL (WINAPI *WinRingsStartStandaloneFn)(HWND hostWindow);
 
 struct WinRingsApi
 {
@@ -65,6 +62,7 @@ struct WinRingsApi
     UINT32 productVersion;
     UINT32 reserved;
     WinRingsRequestShutdownFn RequestShutdown;
+    WinRingsStartStandaloneFn StartStandalone;
 };
 
 typedef const WinRingsApi *(WINAPI *WinRingsGetApiFn)(UINT32 requestedAbi);

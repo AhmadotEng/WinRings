@@ -17,9 +17,6 @@
 
 #define WINRINGS_HOST_MUTEX_W               L"Local\\WinRings.Host.Instance.v1"
 #define WINRINGS_SETUP_MUTEX_W              L"Local\\WinRings.Setup.Instance.v1"
-#define WINRINGS_HOST_ATTEMPT_COOKIE_PROP_W L"WinRings.Host.AttemptCookie.v1"
-#define WINRINGS_HOST_SAFETY_REGISTRY_W     L"Software\\WinRings\\HostSafety"
-#define WINRINGS_HOST_SAFETY_MUTEX_PREFIX_W L"Global\\WinRings.HostSafety.v1."
 
 #define WINRINGS_HOST_CONTROL_MESSAGE_W     L"WinRings.Host.Control.v1"
 #define WINRINGS_SHELL_STATUS_MESSAGE_W     L"WinRings.Shell.Status.v1"
@@ -29,10 +26,10 @@
 #define WINRINGS_GET_API_EXPORT_A           "WinRings_GetApi"
 #define WINRINGS_RUN_PREVIEW_EXPORT_A       "WinRings_RunPreview"
 
-#define WINRINGS_PRODUCT_VERSION_MAJOR      4
-#define WINRINGS_PRODUCT_VERSION_MINOR      2
+#define WINRINGS_PRODUCT_VERSION_MAJOR      5
+#define WINRINGS_PRODUCT_VERSION_MINOR      0
 #define WINRINGS_PRODUCT_VERSION_PATCH      0
 #define WINRINGS_PRODUCT_VERSION_BUILD      0
-#define WINRINGS_PRODUCT_VERSION_STR_A      "4.2.0.0"
-#define WINRINGS_PRODUCT_VERSION_STR_W      L"4.2.0.0"
-#define WINRINGS_PRODUCT_VERSION_SHORT_W    L"4.2"
+#define WINRINGS_PRODUCT_VERSION_STR_A      "5.0.0.0"
+#define WINRINGS_PRODUCT_VERSION_STR_W      L"5.0.0.0"
+#define WINRINGS_PRODUCT_VERSION_SHORT_W    L"5.0"

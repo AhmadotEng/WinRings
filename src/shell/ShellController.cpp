@@ -9,11 +9,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "../shared/RuntimePerfMath.h"
 #include "../shared/WinRingsApi.h"
 #include "../shared/WinRingsConfig.h"
 #include "../shared/WinRingsDeltaIpc.h"
@@ -84,19 +86,23 @@ namespace winrings
     namespace
     {
         constexpr UINT_PTR kWatchdogTimerId = 1;
-        constexpr UINT kWatchdogIntervalMs = 1000;
+        constexpr UINT_PTR kLiveRefreshTimerId = 2;
+        constexpr UINT_PTR kGlideTimerId = 9001;
+        constexpr UINT_PTR kLaunchPromoteTimerId = 9002;
+        constexpr UINT kWatchdogIntervalMs = 1500;
         constexpr wchar_t kPreviewControlClassW[] = L"WinRings.Preview.Control.v1";
+        constexpr wchar_t kHookControlClassW[] = L"WinRings.Hook.Control.v1";
 
-        bool IsCurrentProcessExplorer() noexcept
-        {
-            wchar_t path[MAX_PATH]{};
-            const DWORD len = GetModuleFileNameW(nullptr, path, _countof(path));
-            if (!len || len >= _countof(path))
-                return false;
-            const wchar_t* slash = wcsrchr(path, L'\\');
-            const wchar_t* name = slash ? (slash + 1) : path;
-            return _wcsicmp(name, L"explorer.exe") == 0;
-        }
+        constexpr UINT kMsgDrainHookActions = WM_APP + 101;
+        constexpr UINT kMsgPointerMove = WM_APP + 102;
+        constexpr UINT kMsgPrewarm = WM_APP + 103;
+        constexpr UINT kMsgUserPointerDelta = WM_APP + 104;
+        constexpr UINT kMsgFolderCacheReady = WM_APP + 51;
+
+        constexpr UINT kHookMsgUpdateConfig = WM_APP + 201;
+        constexpr UINT kHookMsgSetSuspended = WM_APP + 202;
+        constexpr UINT kHookMsgResetTransient = WM_APP + 203;
+        constexpr UINT kHookMsgShutdown = WM_APP + 204;
 
         std::wstring ResolveSiblingPath(HMODULE mod, const wchar_t* fileName)
         {
@@ -169,22 +175,48 @@ namespace winrings
             return pt;
         }
 
+        enum class HookActionKind : uint8_t
+        {
+            TriggerPressed,
+            TriggerReleased,
+            DoubleTapLastApp,
+            MouseWheel,
+            CancelRequested,
+            ToggleRequested,
+            CommitRequested,
+            ArrowStep,
+            FilterChar,
+            FilterBackspace
+        };
+
+        struct HookAction
+        {
+            HookActionKind kind = HookActionKind::CancelRequested;
+            int32_t x = 0;
+            int32_t y = 0;
+            int32_t delta = 0;
+            bool flag = false; // shiftHeld for press/toggle, isTap for release
+            wchar_t ch = 0;
+            std::wstring profileId;
+        };
+
         class ControllerRuntime
         {
         public:
-            ControllerRuntime(HMODULE shellModule, bool previewMode)
+            ControllerRuntime(HMODULE shellModule, bool previewMode, HWND explicitHostWindow = nullptr)
                 : m_shellModule(shellModule)
                 , m_previewMode(previewMode)
+                , m_initialHostWindow(explicitHostWindow)
             {
             }
 
-            ~ControllerRuntime()
-            {
-                CleanupHostHandle();
-            }
+            ~ControllerRuntime() = default;
 
             int Run()
             {
+                // Elevate dedicated input-hook & frame-0 render thread so background CPU load never adds latency.
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
                 if (HMODULE user32 = GetModuleHandleW(L"user32.dll"))
                 {
                     using SetThreadDpiCtxFn = DPI_AWARENESS_CONTEXT (WINAPI*)(DPI_AWARENESS_CONTEXT);
@@ -198,7 +230,6 @@ namespace winrings
 
                 m_statusMessage = RegisterWindowMessageW(WINRINGS_SHELL_STATUS_MESSAGE_W);
                 m_commandMessage = RegisterWindowMessageW(WINRINGS_SHELL_COMMAND_MESSAGE_W);
-                m_shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
 
                 const wchar_t* clsName = m_previewMode ? kPreviewControlClassW : WINRINGS_SHELL_CONTROL_CLASS_W;
                 WNDCLASSEXW wc{ sizeof(wc) };
@@ -227,9 +258,10 @@ namespace winrings
                 }
                 else
                 {
-                    AcquireHostHandshake();
+                    AcquireHostHandshake(m_initialHostWindow);
                     SetTimer(m_controlHwnd, kWatchdogTimerId, kWatchdogIntervalMs, nullptr);
                     Arm(false);
+                    PostMessageW(m_controlHwnd, kMsgPrewarm, 0, 0);
                 }
 
                 MSG msg{};
@@ -239,13 +271,22 @@ namespace winrings
                     DispatchMessageW(&msg);
                 }
 
+                const bool notifyOnExit = m_notifyDisarmedOnQuit;
                 Disarm(false);
                 if (m_controlHwnd && IsWindow(m_controlHwnd))
                 {
+                    // Free any unconsumed in-process async delta payloads before destroying m_controlHwnd.
+                    MSG stale{};
+                    while (PeekMessageW(&stale, m_controlHwnd, WINRINGS_MSG_DELTA_ASYNC, WINRINGS_MSG_DELTA_ASYNC, PM_REMOVE))
+                    {
+                        if (stale.wParam == WINRINGS_COPYDATA_DELTA_V1 && stale.lParam != 0)
+                            HeapFree(GetProcessHeap(), 0, reinterpret_cast<void*>(stale.lParam));
+                    }
                     DestroyWindow(m_controlHwnd);
                     m_controlHwnd = nullptr;
                 }
-                CleanupHostHandle();
+                if (notifyOnExit && !m_previewMode)
+                    PostStatusToHost(WINRINGS_DLL_STATUS_DISARMED);
                 if (SUCCEEDED(hrOle))
                     OleUninitialize();
                 return 0;
@@ -269,12 +310,247 @@ namespace winrings
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
 
+            void EnqueueHookAction(HookAction action)
+            {
+                bool needPost = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_hookActionMutex);
+                    needPost = m_hookActions.empty();
+                    m_hookActions.push_back(std::move(action));
+                }
+                if (needPost && m_controlHwnd)
+                    PostMessageW(m_controlHwnd, kMsgDrainHookActions, 0, 0);
+            }
+
+            void EnqueueCoalescedPointerMove(int32_t x, int32_t y) noexcept
+            {
+                m_latestPointerPacked.store(PackPointerCoords(x, y), std::memory_order_release);
+                if (!m_pointerMoveQueued.exchange(true, std::memory_order_acq_rel) && m_controlHwnd)
+                    PostMessageW(m_controlHwnd, kMsgPointerMove, 0, 0);
+            }
+
+            void EnqueueUserPointerDelta(int32_t x, int32_t y) noexcept
+            {
+                m_latestGlidePointerPacked.store(PackPointerCoords(x, y), std::memory_order_release);
+                if (!m_glidePointerQueued.exchange(true, std::memory_order_acq_rel) && m_controlHwnd)
+                    PostMessageW(m_controlHwnd, kMsgUserPointerDelta, 0, 0);
+            }
+
+            void FlushPendingPointerMove()
+            {
+                if (!m_pointerMoveQueued.exchange(false, std::memory_order_acq_rel))
+                    return;
+                if (!m_armed || !m_overlay.IsOpen())
+                    return;
+                int32_t px = 0, py = 0;
+                UnpackPointerCoords(m_latestPointerPacked.load(std::memory_order_acquire), px, py);
+                m_overlay.UpdatePointer(px, py);
+            }
+
+            void FlushPendingUserPointerDelta()
+            {
+                if (!m_glidePointerQueued.exchange(false, std::memory_order_acq_rel))
+                    return;
+                if (!m_armed || !m_tracker.IsPointerGlideActive())
+                    return;
+                int32_t px = 0, py = 0;
+                UnpackPointerCoords(m_latestGlidePointerPacked.load(std::memory_order_acquire), px, py);
+                m_tracker.OnUserMouseMove(POINT{ px, py });
+            }
+
+            void ClearHookActionQueue()
+            {
+                std::lock_guard<std::mutex> lock(m_hookActionMutex);
+                m_hookActions.clear();
+            }
+
+            void DrainHookActions()
+            {
+                for (;;)
+                {
+                    HookAction act;
+                    {
+                        std::lock_guard<std::mutex> lock(m_hookActionMutex);
+                        if (m_hookActions.empty())
+                            break;
+                        act = std::move(m_hookActions.front());
+                        m_hookActions.pop_front();
+                    }
+                    if (!m_armed)
+                        continue;
+
+                    switch (act.kind)
+                    {
+                    case HookActionKind::TriggerPressed:
+                    {
+                        POINT openPt{ act.x, act.y };
+                        if (act.flag && m_config.shiftCenterOnActiveMonitor)
+                            openPt = GetActiveMonitorCenterPhysical();
+                        OpenRingAt(openPt.x, openPt.y, false, act.profileId);
+                        break;
+                    }
+                    case HookActionKind::TriggerReleased:
+                    {
+                        m_pointerMoveQueued.store(false, std::memory_order_release);
+                        if (!m_overlay.IsOpen())
+                            break;
+                        if (act.flag)
+                        {
+                            m_overlay.LockOpen();
+                        }
+                        else
+                        {
+                            m_overlay.UpdatePointer(act.x, act.y);
+                            m_overlay.CommitSelectionAndClose();
+                        }
+                        break;
+                    }
+                    case HookActionKind::DoubleTapLastApp:
+                    {
+                        m_pointerMoveQueued.store(false, std::memory_order_release);
+                        if (m_overlay.IsOpen())
+                            m_overlay.Dismiss();
+                        HWND prev = m_tracker.ResolvePreviousSwitchTarget(m_overlay.Hwnd());
+                        if (prev && IsWindow(prev))
+                        {
+                            m_tracker.ActivateWindow(prev,
+                                act.flag && m_config.shiftCenterOnActiveMonitor,
+                                m_config.pointerFollow);
+                        }
+                        break;
+                    }
+                    case HookActionKind::MouseWheel:
+                    {
+                        FlushPendingPointerMove();
+                        if (m_overlay.IsOpen())
+                            m_overlay.HandleScrollWheel(act.delta);
+                        break;
+                    }
+                    case HookActionKind::CancelRequested:
+                    {
+                        m_pointerMoveQueued.store(false, std::memory_order_release);
+                        if (m_overlay.IsOpen())
+                            m_overlay.HandleEscapeKey();
+                        break;
+                    }
+                    case HookActionKind::ToggleRequested:
+                    {
+                        ToggleStickyRing(act.profileId);
+                        break;
+                    }
+                    case HookActionKind::CommitRequested:
+                    {
+                        FlushPendingPointerMove();
+                        if (m_overlay.IsOpen())
+                            m_overlay.CommitSelectionAndClose();
+                        break;
+                    }
+                    case HookActionKind::ArrowStep:
+                    {
+                        if (m_overlay.IsOpen())
+                            m_overlay.HandleScrollWheel(act.delta);
+                        break;
+                    }
+                    case HookActionKind::FilterChar:
+                    {
+                        if (m_overlay.IsOpen())
+                            m_overlay.AppendFilterChar(act.ch);
+                        break;
+                    }
+                    case HookActionKind::FilterBackspace:
+                    {
+                        if (m_overlay.IsOpen())
+                            m_overlay.BackspaceFilter();
+                        break;
+                    }
+                    }
+                }
+            }
+
+            void PrewarmRuntime()
+            {
+                if (!m_armed || m_overlay.IsOpen())
+                    return;
+                SlotModel::PrefetchPinnedFoldersAsync(m_config, m_overlay.Hwnd(), kMsgFolderCacheReady);
+                auto warmSlots = SlotModel::BuildRingSlots(
+                    m_overlay.Hwnd(), m_config, m_tracker, m_tracker.WicFactory(), &m_appIndex, L"default");
+                m_overlay.PrewarmSlots(warmSlots);
+            }
+
+            void ScheduleLiveSlotRefresh(UINT delayMs = kLiveSlotRefreshDebounceMs) noexcept
+            {
+                if (!m_armed || !m_controlHwnd || !m_overlay.IsOpen())
+                    return;
+                if (m_liveRefreshPending)
+                    return;
+                m_liveRefreshPending = true;
+                SetTimer(m_controlHwnd, kLiveRefreshTimerId, delayMs, nullptr);
+            }
+
+            void PerformLiveSlotRefresh()
+            {
+                m_liveRefreshPending = false;
+                if (!m_armed || !m_overlay.IsOpen())
+                    return;
+                if (!m_overlay.CanRunLiveSlotRefresh())
+                {
+                    // Defer cleanly until active drag/reorder/orbital menu completes.
+                    ScheduleLiveSlotRefresh(250u);
+                    return;
+                }
+                auto slots = SlotModel::BuildRingSlots(
+                    m_overlay.Hwnd(), m_config, m_tracker, m_tracker.WicFactory(), &m_appIndex, m_activeProfileId);
+                m_overlay.SyncLiveSlots(std::move(slots));
+            }
+
             LRESULT HandleControlMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             {
-                if (msg == m_shellHookMessage)
+                if (msg == kMsgDrainHookActions)
                 {
-                    if (m_armed)
-                        m_tracker.OnShellHookMessage(wp, lp);
+                    DrainHookActions();
+                    return 0;
+                }
+                if (msg == kMsgPointerMove)
+                {
+                    FlushPendingPointerMove();
+                    return 0;
+                }
+                if (msg == kMsgUserPointerDelta)
+                {
+                    FlushPendingUserPointerDelta();
+                    return 0;
+                }
+                if (msg == kMsgPrewarm)
+                {
+                    PrewarmRuntime();
+                    return 0;
+                }
+
+                if (msg == WINRINGS_MSG_DELTA_ASYNC)
+                {
+                    if (wp == WINRINGS_COPYDATA_DELTA_V1 && lp != 0)
+                    {
+                        std::vector<WinRingsDeltaPacket> batch;
+                        batch.reserve(8);
+                        auto consume = [&](LPARAM rawPtr) {
+                            auto* p = reinterpret_cast<WinRingsDeltaPacket*>(rawPtr);
+                            const WinRingsDeltaPacket pkt = *p;
+                            HeapFree(GetProcessHeap(), 0, p);
+                            CoalesceDeltaPacket(batch, pkt);
+                        };
+                        consume(lp);
+
+                        // Drain & coalesce any rapid queued updates (sliders, rapid tab switches, pause toggles).
+                        MSG nextMsg{};
+                        while (PeekMessageW(&nextMsg, hwnd, WINRINGS_MSG_DELTA_ASYNC, WINRINGS_MSG_DELTA_ASYNC, PM_REMOVE))
+                        {
+                            if (nextMsg.wParam == WINRINGS_COPYDATA_DELTA_V1 && nextMsg.lParam != 0)
+                                consume(nextMsg.lParam);
+                        }
+
+                        for (const auto& pkt : batch)
+                            HandleDeltaPacket(pkt);
+                    }
                     return 0;
                 }
 
@@ -304,19 +580,23 @@ namespace winrings
                         return TRUE;
 
                     case WINRINGS_CMD_EXIT:
-                        Disarm(true);
+                        m_notifyDisarmedOnQuit = true;
+                        PostQuitMessage(0);
                         return TRUE;
 
                     case WINRINGS_CMD_SUSPEND_INPUT:
-                        m_input.SetSuspended(true);
+                        PushHookSuspended(true);
+                        ClearHookActionQueue();
+                        m_pointerMoveQueued.store(false, std::memory_order_release);
+                        m_glidePointerQueued.store(false, std::memory_order_release);
                         if (m_overlay.IsOpen())
                             m_overlay.Dismiss();
                         return TRUE;
 
                     case WINRINGS_CMD_REFRESH_INPUT:
-                        m_input.SetSuspended(m_userPaused);
+                        PushHookSuspended(m_userPaused);
                         if (!m_userPaused)
-                            m_input.ResetTransientState();
+                            PushHookResetTransient();
                         return TRUE;
 
                     case WINRINGS_CMD_RELOAD_CONFIG:
@@ -331,21 +611,36 @@ namespace winrings
                         return static_cast<LRESULT>(bits);
                     }
 
-                    case WINRINGS_CMD_REATTACH:
-                        HandleReattach(reinterpret_cast<HWND>(lp));
-                        return TRUE;
-
                     default:
                         return FALSE;
                     }
                 }
 
+                if (msg == WM_SETTINGCHANGE || msg == WM_DWMCOLORIZATIONCOLORCHANGED)
+                {
+                    m_overlay.InvalidateSystemThemeCache();
+                    return 0;
+                }
+
                 if (msg == WM_TIMER)
                 {
-                    if (wp == 9001)
+                    if (wp == kLiveRefreshTimerId)
+                    {
+                        KillTimer(hwnd, kLiveRefreshTimerId);
+                        PerformLiveSlotRefresh();
+                        return 0;
+                    }
+                    if (wp == kGlideTimerId)
                     {
                         if (m_armed)
                             m_tracker.OnGlideTimerTick();
+                        return 0;
+                    }
+                    if (wp == kLaunchPromoteTimerId)
+                    {
+                        KillTimer(hwnd, kLaunchPromoteTimerId);
+                        if (m_armed)
+                            m_tracker.OnLaunchPromoteTimerTick();
                         return 0;
                     }
                     if (wp == kWatchdogTimerId && !m_previewMode)
@@ -357,63 +652,261 @@ namespace winrings
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
 
-            void CleanupHostHandle() noexcept
-            {
-                if (m_hostProcess)
-                {
-                    CloseHandle(m_hostProcess);
-                    m_hostProcess = nullptr;
-                }
-            }
-
             void AcquireHostHandshake(HWND explicitHostWindow = nullptr)
             {
-                CleanupHostHandle();
                 m_hostWindow = explicitHostWindow;
-                m_attemptCookie = 0;
-
                 if (!m_hostWindow)
-                {
-                    for (int i = 0; i < 15 && !m_hostWindow; ++i)
-                    {
-                        m_hostWindow = FindWindowW(WINRINGS_HOST_WINDOW_CLASS_W, WINRINGS_HOST_WINDOW_TITLE_W);
-                        if (!m_hostWindow)
-                            Sleep(40);
-                    }
-                }
-                if (m_hostWindow && IsWindow(m_hostWindow))
-                {
-                    m_attemptCookie = reinterpret_cast<UINT_PTR>(
-                        GetPropW(m_hostWindow, WINRINGS_HOST_ATTEMPT_COOKIE_PROP_W));
-                    DWORD hostPid = 0;
-                    GetWindowThreadProcessId(m_hostWindow, &hostPid);
-                    if (hostPid)
-                        m_hostProcess = OpenProcess(SYNCHRONIZE, FALSE, hostPid);
-                }
+                    m_hostWindow = FindWindowW(WINRINGS_HOST_WINDOW_CLASS_W, WINRINGS_HOST_WINDOW_TITLE_W);
             }
 
             void PostStatusToHost(WinRingsDllStatus status) noexcept
             {
-                if (m_previewMode || !m_hostWindow || !IsWindow(m_hostWindow) || !m_attemptCookie || !m_statusMessage)
+                if (m_previewMode || !m_hostWindow || !IsWindow(m_hostWindow) || !m_statusMessage)
                     return;
                 const UINT64 packed = (static_cast<UINT64>(GetCurrentProcessId()) << 32) | static_cast<UINT64>(status);
-                PostMessageW(m_hostWindow, m_statusMessage,
-                    static_cast<WPARAM>(packed),
-                    static_cast<LPARAM>(m_attemptCookie));
+                PostMessageW(m_hostWindow, m_statusMessage, static_cast<WPARAM>(packed), 0);
             }
 
             void CheckHostWatchdog()
             {
                 if (!m_armed)
                     return;
-                bool hostGone = false;
                 if (!m_hostWindow || !IsWindow(m_hostWindow))
-                    hostGone = true;
-                else if (m_hostProcess && WaitForSingleObject(m_hostProcess, 0) == WAIT_OBJECT_0)
-                    hostGone = true;
+                    PostQuitMessage(0);
+            }
 
-                if (hostGone)
-                    Disarm(false);
+            struct HookThreadState
+            {
+                ControllerRuntime* owner = nullptr;
+                HANDLE readyEvent = nullptr;
+                InputEngine input;
+            };
+
+            static LRESULT CALLBACK HookControlWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept
+            {
+                auto* st = reinterpret_cast<HookThreadState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                if (msg == WM_NCCREATE)
+                {
+                    st = static_cast<HookThreadState*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                }
+                if (st && st->owner)
+                {
+                    try
+                    {
+                        if (msg == kHookMsgUpdateConfig)
+                        {
+                            SwitcherConfig cfgCopy;
+                            {
+                                std::lock_guard<std::mutex> lock(st->owner->m_hookConfigMutex);
+                                cfgCopy = st->owner->m_hookPendingConfig;
+                            }
+                            st->input.UpdateConfig(cfgCopy);
+                            return 0;
+                        }
+                        if (msg == kHookMsgSetSuspended)
+                        {
+                            st->input.SetSuspended(wp != 0);
+                            return 0;
+                        }
+                        if (msg == kHookMsgResetTransient)
+                        {
+                            st->input.ResetTransientState();
+                            return 0;
+                        }
+                        if (msg == kHookMsgShutdown)
+                        {
+                            PostQuitMessage(0);
+                            return 0;
+                        }
+                    }
+                    catch (...) {}
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+
+            static DWORD WINAPI InputHookThreadProc(void* param)
+            {
+                auto* owner = static_cast<ControllerRuntime*>(param);
+                // Run WH_MOUSE_LL / WH_KEYBOARD_LL on a dedicated TIME_CRITICAL thread with zero
+                // D3D/D2D/DWM/COM/disk work so mouse/keyboard hooks always complete in < 0.05 ms.
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+                HookThreadState state{};
+                state.owner = owner;
+
+                WNDCLASSEXW wc{ sizeof(wc) };
+                wc.lpfnWndProc = HookControlWndProc;
+                wc.hInstance = owner->m_shellModule;
+                wc.lpszClassName = kHookControlClassW;
+                RegisterClassExW(&wc);
+
+                HWND hookHwnd = CreateWindowExW(
+                    0, kHookControlClassW, L"", 0,
+                    0, 0, 0, 0,
+                    HWND_MESSAGE, nullptr, owner->m_shellModule, &state);
+                owner->m_hookControlHwnd.store(hookHwnd, std::memory_order_release);
+
+                SwitcherConfig initialCfg;
+                {
+                    std::lock_guard<std::mutex> lock(owner->m_hookConfigMutex);
+                    initialCfg = owner->m_hookPendingConfig;
+                }
+
+                InputEngine::Callbacks inputCb{};
+                inputCb.isRingOpen = [owner]() { return owner->m_overlay.IsOpenFast(); };
+                inputCb.isRingLockedOpen = [owner]() { return owner->m_overlay.IsLockedOpenFast(); };
+                inputCb.isTrayPreviewOpen = [owner]() { return owner->m_overlay.IsTrayPreviewOpenFast(); };
+                inputCb.isRingDragActive = [owner]() { return owner->m_overlay.IsDragOrReorderActiveFast(); };
+                inputCb.isPointInOverlay = [owner](POINT pt) { return owner->m_overlay.IsPointInActiveBoundsFast(pt); };
+                inputCb.getOverlayDpiScale = [owner]() { return owner->m_overlay.DpiScaleFast(); };
+                inputCb.getActiveProfileId = [owner]() { return owner->m_overlay.ActiveProfileIdFast(); };
+
+                inputCb.onTriggerPressed = [owner](int x, int y, const std::wstring& profileId) {
+                    HookAction a{};
+                    a.kind = HookActionKind::TriggerPressed;
+                    a.x = x;
+                    a.y = y;
+                    a.flag = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    a.profileId = profileId;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onTriggerReleased = [owner](int x, int y, bool isTap) {
+                    HookAction a{};
+                    a.kind = HookActionKind::TriggerReleased;
+                    a.x = x;
+                    a.y = y;
+                    a.flag = isTap;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onDoubleTapLastApp = [owner]() {
+                    HookAction a{};
+                    a.kind = HookActionKind::DoubleTapLastApp;
+                    a.flag = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onMouseMoved = [owner](int x, int y) {
+                    owner->EnqueueCoalescedPointerMove(x, y);
+                };
+                inputCb.onMouseWheel = [owner](int delta) {
+                    HookAction a{};
+                    a.kind = HookActionKind::MouseWheel;
+                    a.delta = delta;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onCancelRequested = [owner]() {
+                    HookAction a{};
+                    a.kind = HookActionKind::CancelRequested;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onToggleRequested = [owner](const std::wstring& profileId) {
+                    HookAction a{};
+                    a.kind = HookActionKind::ToggleRequested;
+                    a.profileId = profileId;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onCommitRequested = [owner]() {
+                    HookAction a{};
+                    a.kind = HookActionKind::CommitRequested;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onArrowStep = [owner](int delta) {
+                    HookAction a{};
+                    a.kind = HookActionKind::ArrowStep;
+                    a.delta = delta;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onFilterChar = [owner](wchar_t ch) {
+                    HookAction a{};
+                    a.kind = HookActionKind::FilterChar;
+                    a.ch = ch;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onFilterBackspace = [owner]() {
+                    HookAction a{};
+                    a.kind = HookActionKind::FilterBackspace;
+                    owner->EnqueueHookAction(std::move(a));
+                };
+                inputCb.onUserPointerDelta = [owner](POINT pt) {
+                    if (owner->m_tracker.IsPointerGlideActive())
+                        owner->EnqueueUserPointerDelta(pt.x, pt.y);
+                };
+
+                state.input.Install(initialCfg, std::move(inputCb));
+                state.input.SetSuspended(false);
+
+                if (owner->m_hookReadyEvent)
+                    SetEvent(owner->m_hookReadyEvent);
+
+                MSG msg{};
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+                {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                state.input.Uninstall();
+                owner->m_hookControlHwnd.store(nullptr, std::memory_order_release);
+                if (hookHwnd && IsWindow(hookHwnd))
+                    DestroyWindow(hookHwnd);
+                return 0;
+            }
+
+            void StartHookThread()
+            {
+                StopHookThread();
+                {
+                    std::lock_guard<std::mutex> lock(m_hookConfigMutex);
+                    m_hookPendingConfig = m_config;
+                }
+                m_hookReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                m_hookThread = CreateThread(nullptr, 0, InputHookThreadProc, this, 0, nullptr);
+                if (m_hookThread && m_hookReadyEvent)
+                    WaitForSingleObject(m_hookReadyEvent, 2000);
+                if (m_hookReadyEvent)
+                {
+                    CloseHandle(m_hookReadyEvent);
+                    m_hookReadyEvent = nullptr;
+                }
+            }
+
+            void StopHookThread()
+            {
+                HWND hookHwnd = m_hookControlHwnd.load(std::memory_order_acquire);
+                if (hookHwnd && IsWindow(hookHwnd))
+                    PostMessageW(hookHwnd, kHookMsgShutdown, 0, 0);
+                if (m_hookThread)
+                {
+                    WaitForSingleObject(m_hookThread, 2500);
+                    CloseHandle(m_hookThread);
+                    m_hookThread = nullptr;
+                }
+                m_hookControlHwnd.store(nullptr, std::memory_order_release);
+            }
+
+            void PushHookConfig(const SwitcherConfig& cfg)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_hookConfigMutex);
+                    m_hookPendingConfig = cfg;
+                }
+                HWND hookHwnd = m_hookControlHwnd.load(std::memory_order_acquire);
+                if (hookHwnd && IsWindow(hookHwnd))
+                    PostMessageW(hookHwnd, kHookMsgUpdateConfig, 0, 0);
+            }
+
+            void PushHookSuspended(bool suspended) noexcept
+            {
+                HWND hookHwnd = m_hookControlHwnd.load(std::memory_order_acquire);
+                if (hookHwnd && IsWindow(hookHwnd))
+                    PostMessageW(hookHwnd, kHookMsgSetSuspended, suspended ? 1 : 0, 0);
+            }
+
+            void PushHookResetTransient() noexcept
+            {
+                HWND hookHwnd = m_hookControlHwnd.load(std::memory_order_acquire);
+                if (hookHwnd && IsWindow(hookHwnd))
+                    PostMessageW(hookHwnd, kHookMsgResetTransient, 0, 0);
             }
 
             void Arm(bool forPreview)
@@ -422,7 +915,7 @@ namespace winrings
                     return;
 
                 m_config = SwitcherConfig::LoadOrCreate();
-                m_tracker.Initialize(m_controlHwnd);
+                m_tracker.Initialize(m_controlHwnd, [this]() { ScheduleLiveSlotRefresh(); });
 
                 RingOverlay::Callbacks overlayCb{};
                 overlayCb.launchTools = [this](const std::wstring& args) {
@@ -440,12 +933,24 @@ namespace winrings
                 overlayCb.onExitRequested = [this]() {
                     if (m_previewMode)
                         PostQuitMessage(0);
+                    else if (m_hostWindow && IsWindow(m_hostWindow))
+                    {
+                        if (const UINT hostCtrl = RegisterWindowMessageW(WINRINGS_HOST_CONTROL_MESSAGE_W))
+                            PostMessageW(m_hostWindow, hostCtrl, WINRINGS_HOST_CTRL_EXIT, 0);
+                    }
                     else if (m_controlHwnd)
+                    {
                         PostMessageW(m_controlHwnd, m_commandMessage, WINRINGS_CMD_EXIT, 0);
+                    }
                 };
                 overlayCb.onOverlayClosed = [this]() {
-                    m_input.ResetTransientState();
+                    PushHookResetTransient();
                     m_tracker.CancelPointerGlide();
+                    m_tracker.SetLiveWindowNotifyEnabled(false);
+                    if (m_controlHwnd && m_liveRefreshPending)
+                        KillTimer(m_controlHwnd, kLiveRefreshTimerId);
+                    m_liveRefreshPending = false;
+                    m_pointerMoveQueued.store(false, std::memory_order_release);
                     if (m_previewMode)
                         PostQuitMessage(0);
                 };
@@ -459,89 +964,14 @@ namespace winrings
                 }
                 m_appIndex.StartAsyncRefresh();
                 m_overlay.SetConfig(m_config);
+                SlotModel::PrefetchPinnedFoldersAsync(m_config, m_overlay.Hwnd(), kMsgFolderCacheReady);
 
-                InputEngine::Callbacks inputCb{};
-                inputCb.isRingOpen = [this]() { return m_overlay.IsOpen(); };
-                inputCb.isRingLockedOpen = [this]() { return m_overlay.IsLockedOpen(); };
-                inputCb.isTrayPreviewOpen = [this]() { return m_overlay.IsOpenedForTrayPreview(); };
-                inputCb.isRingDragActive = [this]() { return m_overlay.IsDragOrReorderActive(); };
-                inputCb.isPointInOverlay = [this](POINT pt) { return m_overlay.IsPointInActiveBounds(pt); };
-                inputCb.getOverlayDpiScale = [this]() { return m_overlay.DpiScale(); };
-                inputCb.getActiveProfileId = [this]() { return m_activeProfileId; };
-                inputCb.onTriggerPressed = [this](int x, int y, const std::wstring& profileId) {
-                    const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                    POINT openPt{ x, y };
-                    if (shiftHeld && m_config.shiftCenterOnActiveMonitor)
-                        openPt = GetActiveMonitorCenterPhysical();
-                    OpenRingAt(openPt.x, openPt.y, false, profileId);
-                };
-                inputCb.onTriggerReleased = [this](int x, int y, bool isTap) {
-                    if (!m_overlay.IsOpen())
-                        return;
-                    if (isTap)
-                    {
-                        m_overlay.LockOpen();
-                    }
-                    else
-                    {
-                        m_overlay.UpdatePointer(x, y);
-                        m_overlay.CommitSelectionAndClose();
-                    }
-                };
-                inputCb.onDoubleTapLastApp = [this]() {
-                    if (m_overlay.IsOpen())
-                        m_overlay.Dismiss();
-                    HWND prev = m_tracker.ResolvePreviousSwitchTarget(m_overlay.Hwnd());
-                    if (prev && IsWindow(prev))
-                    {
-                        const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                        m_tracker.ActivateWindow(prev,
-                            shiftHeld && m_config.shiftCenterOnActiveMonitor,
-                            m_config.pointerFollow);
-                    }
-                };
-                inputCb.onMouseMoved = [this](int x, int y) {
-                    if (m_overlay.IsOpen())
-                        m_overlay.UpdatePointer(x, y);
-                };
-                inputCb.onMouseWheel = [this](int delta) {
-                    if (m_overlay.IsOpen())
-                        m_overlay.HandleScrollWheel(delta);
-                };
-                inputCb.onCancelRequested = [this]() {
-                    if (m_overlay.IsOpen())
-                        m_overlay.HandleEscapeKey();
-                };
-                inputCb.onToggleRequested = [this](const std::wstring& profileId) {
-                    ToggleStickyRing(profileId);
-                };
-                inputCb.onCommitRequested = [this]() {
-                    if (m_overlay.IsOpen())
-                        m_overlay.CommitSelectionAndClose();
-                };
-                inputCb.onArrowStep = [this](int delta) {
-                    if (m_overlay.IsOpen())
-                        m_overlay.HandleScrollWheel(delta);
-                };
-                inputCb.onFilterChar = [this](wchar_t ch) {
-                    if (m_overlay.IsOpen())
-                        m_overlay.AppendFilterChar(ch);
-                };
-                inputCb.onFilterBackspace = [this]() {
-                    if (m_overlay.IsOpen())
-                        m_overlay.BackspaceFilter();
-                };
-                inputCb.onUserPointerDelta = [this](POINT pt) {
-                    m_tracker.OnUserMouseMove(pt);
-                };
-
-                m_input.Install(m_config, std::move(inputCb));
-                m_input.SetSuspended(false);
+                StartHookThread();
                 m_armed = true;
 
                 if (!forPreview)
                 {
-                    ShellDiagLog(L"ShellCtrl", L"Arm: Radial Switcher ready (tex=%s glass=%d tone=%d)",
+                    ShellDiagLog(L"ShellCtrl", L"Arm: Standalone Radial Switcher ready (tex=%s glass=%d tone=%d)",
                         ToString(m_config.surfaceTexture), m_config.glassLevel, m_config.lightDarkMode);
                     PostStatusToHost(WINRINGS_DLL_STATUS_READY);
                 }
@@ -559,7 +989,13 @@ namespace winrings
                 ShellDiagLog(L"ShellCtrl", L"Disarm(notifyHost=%d)", notifyHost ? 1 : 0);
 
                 m_armed = false;
-                m_input.Uninstall();
+                if (m_controlHwnd && m_liveRefreshPending)
+                    KillTimer(m_controlHwnd, kLiveRefreshTimerId);
+                m_liveRefreshPending = false;
+                StopHookThread();
+                ClearHookActionQueue();
+                m_pointerMoveQueued.store(false, std::memory_order_release);
+                m_glidePointerQueued.store(false, std::memory_order_release);
                 if (m_overlay.IsOpen())
                     m_overlay.Dismiss();
                 m_overlay.Shutdown();
@@ -570,18 +1006,14 @@ namespace winrings
                     PostStatusToHost(WINRINGS_DLL_STATUS_DISARMED);
             }
 
-            void HandleReattach(HWND newHostWindow)
-            {
-                Disarm(false);
-                AcquireHostHandshake(newHostWindow);
-                Arm(false);
-            }
-
             void OpenRingAt(int x, int y, bool lockOpen, const std::wstring& profileId = L"default")
             {
                 m_activeProfileId = m_config.ResolveProfile(profileId).id;
                 if (!m_overlay.IsOpen())
                     m_tracker.RecordForegroundBeforeOpen(m_overlay.Hwnd());
+                // Arm kernel-native WinEvent lifecycle hooks BEFORE enumerating slots so apps
+                // finishing startup during or after OpenAt trigger an automatic live refresh.
+                m_tracker.SetLiveWindowNotifyEnabled(true);
                 m_appIndex.EnsureFreshAsync();
                 m_overlay.SetActiveProfileId(m_activeProfileId);
                 auto slots = SlotModel::BuildRingSlots(
@@ -629,7 +1061,8 @@ namespace winrings
                 m_activeProfileId = m_config.ResolveProfile(m_activeProfileId).id;
                 m_overlay.SetActiveProfileId(m_activeProfileId);
                 m_overlay.SetConfig(m_config);
-                m_input.UpdateConfig(m_config);
+                PushHookConfig(m_config);
+                SlotModel::PrefetchPinnedFoldersAsync(m_config, m_overlay.Hwnd(), kMsgFolderCacheReady);
                 if (m_overlay.IsOpen())
                 {
                     auto slots = SlotModel::BuildRingSlots(
@@ -656,12 +1089,18 @@ namespace winrings
                     if (!ApplyDeltaToConfig(m_config, pkt))
                         return false;
                     m_overlay.SetConfig(m_config);
-                    m_input.UpdateConfig(m_config);
+                    PushHookConfig(m_config);
                     return true;
 
                 case DeltaOp::PreviewLiveRing:
                     if (pkt.intParam != 0)
                     {
+                        if (m_userPaused)
+                        {
+                            if (m_overlay.IsOpen() && m_overlay.IsOpenedForTrayPreview())
+                                m_overlay.Dismiss();
+                            return true;
+                        }
                         const std::wstring reqProf = (pkt.previewProfileId[0] != L'\0')
                             ? std::wstring(pkt.previewProfileId)
                             : m_activeProfileId;
@@ -711,9 +1150,9 @@ namespace winrings
 
                 case DeltaOp::SetRingPaused:
                     m_userPaused = (pkt.intParam != 0);
-                    m_input.SetSuspended(m_userPaused);
+                    PushHookSuspended(m_userPaused);
                     if (!m_userPaused)
-                        m_input.ResetTransientState();
+                        PushHookResetTransient();
                     if (m_userPaused && m_overlay.IsOpen())
                         m_overlay.Dismiss();
                     return true;
@@ -727,54 +1166,73 @@ namespace winrings
             bool m_previewMode = false;
             bool m_armed = false;
             bool m_userPaused = false;
+            bool m_notifyDisarmedOnQuit = false;
+            bool m_liveRefreshPending = false;
             std::wstring m_activeProfileId = L"default";
+
+            HWND m_initialHostWindow = nullptr;
 
             HWND m_controlHwnd = nullptr;
             HWND m_hostWindow = nullptr;
-            HANDLE m_hostProcess = nullptr;
-            UINT_PTR m_attemptCookie = 0;
 
             UINT m_statusMessage = 0;
             UINT m_commandMessage = 0;
-            UINT m_shellHookMessage = 0;
+
+            HANDLE m_hookThread = nullptr;
+            HANDLE m_hookReadyEvent = nullptr;
+            std::atomic<HWND> m_hookControlHwnd{ nullptr };
+            std::mutex m_hookConfigMutex;
+            SwitcherConfig m_hookPendingConfig;
+
+            std::mutex m_hookActionMutex;
+            std::deque<HookAction> m_hookActions;
+            std::atomic<uint64_t> m_latestPointerPacked{ 0 };
+            std::atomic<bool> m_pointerMoveQueued{ false };
+            std::atomic<uint64_t> m_latestGlidePointerPacked{ 0 };
+            std::atomic<bool> m_glidePointerQueued{ false };
 
             SwitcherConfig m_config;
             AppIndex m_appIndex;
             WindowTracker m_tracker;
             RingOverlay m_overlay;
-            InputEngine m_input;
         };
 
-        std::atomic<bool> g_explorerStarted{ false };
-
-        DWORD WINAPI ExplorerUiThreadProc(void* param)
+        struct StandaloneStartArgs
         {
-            HMODULE shellMod = static_cast<HMODULE>(param);
-            ControllerRuntime runtime(shellMod, false);
-            return static_cast<DWORD>(runtime.Run());
+            HMODULE shellModule = nullptr;
+            HWND hostWindow = nullptr;
+        };
+
+        std::atomic<bool> g_standaloneRunning{ false };
+
+        DWORD WINAPI StandaloneUiThreadProc(void* param)
+        {
+            std::unique_ptr<StandaloneStartArgs> args(static_cast<StandaloneStartArgs*>(param));
+            ControllerRuntime runtime(args->shellModule, false, args->hostWindow);
+            const int exitCode = runtime.Run();
+            g_standaloneRunning.store(false, std::memory_order_release);
+            return static_cast<DWORD>(exitCode);
         }
     } // namespace
 
-    void ShellController::BootstrapInExplorer(HMODULE shellModule)
+    bool ShellController::StartStandalone(HMODULE shellModule, HWND hostWindow)
     {
-        if (!IsCurrentProcessExplorer())
-            return;
+        if (!shellModule || !hostWindow || !IsWindow(hostWindow))
+            return false;
 
-        if (g_explorerStarted.exchange(true, std::memory_order_acq_rel))
-            return;
+        if (g_standaloneRunning.exchange(true, std::memory_order_acq_rel))
+            return false;
 
-        // Pin WinRingsShell.dll inside explorer.exe for its lifetime; --exit only disarms.
-        HMODULE pinned = nullptr;
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(&ShellController::BootstrapInExplorer),
-            &pinned);
-
-        HANDLE th = CreateThread(nullptr, 0, ExplorerUiThreadProc, shellModule, 0, nullptr);
-        if (th)
-            CloseHandle(th);
-        else
-            g_explorerStarted.store(false, std::memory_order_release);
+        auto* args = new StandaloneStartArgs{ shellModule, hostWindow };
+        HANDLE th = CreateThread(nullptr, 0, StandaloneUiThreadProc, args, 0, nullptr);
+        if (!th)
+        {
+            delete args;
+            g_standaloneRunning.store(false, std::memory_order_release);
+            return false;
+        }
+        CloseHandle(th);
+        return true;
     }
 
     int ShellController::RunStandalonePreview(HMODULE shellModule)

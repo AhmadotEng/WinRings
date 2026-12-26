@@ -15,7 +15,6 @@ namespace winrings::host
         Starting,
         Active,
         Paused,
-        SafetyLocked,
         PreviewOnly
     };
 
@@ -25,8 +24,7 @@ namespace winrings::host
         std::function<bool(const WinRingsDeltaPacket&)> sendDelta;
         std::function<void(bool paused)> setPaused;
         std::function<bool()> toggleRingNow;
-        std::function<bool()> resetSafetyAndStart;
-        std::function<void()> restartHook;
+        std::function<void()> reloadConfig;
         std::function<void()> requestExit;
     };
 

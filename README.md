@@ -17,7 +17,7 @@
 
 ---
 
-**WinRings** integrates cleanly into Windows 11 `explorer.exe` to give you an instant-opening, native **Direct2D + DirectComposition** radial switcher with Windows 11 `HostBackdrop` acrylic glass, smooth 3D glass bevel rims, multi-profile rings, live rounded DWM window thumbnails, type-to-search, `Downloads`/folder fan-outs with OLE drag-out, spring-loaded drag-and-drop window switching, and a single combined lightweight Settings & Tray app (**`WinRingsHost.exe`**) that releases all GPU resources when closed.
+**WinRings** is a standalone, zero-injection, native **Direct2D + DirectComposition** radial switcher for Windows 11 (compatible with both stock `explorer.exe` and replacement shells like **WinRust**) with Windows 11 `HostBackdrop` acrylic glass, smooth 3D glass bevel rims, multi-profile rings, live rounded DWM window thumbnails, type-to-search, `Downloads`/folder fan-outs with OLE drag-out, spring-loaded drag-and-drop window switching, and a single lightweight Settings & Tray host (**`WinRingsHost.exe`**) that releases all Settings GPU resources when closed.
 
 WinRings stays strictly focused on the **Radial Switcher & Gesture Launcher** — it never hooks Windows taskbar modules, system tray UI, or Start Menu internals, so it runs cleanly alongside any companion desktop tools.
 
@@ -71,7 +71,7 @@ and registers `WinRingsHost.exe` under `HKCU\Software\Microsoft\Windows\CurrentV
 | **Hold, Point & Release** | Hold **Mouse Side Back (`XButton1`)** `>= 180 ms` | Opens the Ring at your cursor; flick outward toward any app or submenu item and release to switch immediately. |
 | **Double-Tap Last App** | Double-tap trigger `< 280 ms` | Instantly toggles between your current and previous foreground window (like an instant `Alt+Tab`). |
 | **Keyboard / Solo Modifier** | **`Alt + Space`** *(or bind solo **`Win`** / **`Alt`**, **`Alt + Tab`**, **`Right + Left`** chord, etc.)* | Opens the bound profile at the cursor. Solo `Win`/`Alt` triggers never break `Win+Key` or `Alt+Key` shortcuts. |
-| **Tray Icon** | Left-click / Right-click the **Blue Twin-Ring Tray Icon** | Left-click opens the Settings window; right-click opens quick actions (`Pause/Resume`, `Open Ring Now`, `Open Settings`, `Reload Hook`, `Exit`). |
+| **Tray Icon** | Left-click / Right-click the **Blue Twin-Ring Tray Icon** | Left-click opens the Settings window; right-click opens quick actions (`Pause/Resume`, `Open Ring Now`, `Open Settings`, `Reload Config`, `Exit`). |
 
 ### 2. Settings Window & Live Ring Stage
 
@@ -106,8 +106,8 @@ These built-in workflows are easy to miss at first glance:
   - Hover any running app to fan out up to **9 live rounded DWM window previews** on a concentric curve (with configurable expand-on-hover and a top-right **`×`** close button on every card; **middle-click** also closes immediately).
   - Click an already-visible top-layer app icon to **minimize/hide** it (configurable via **`Click Top App to Hide`**).
   - **Right-click** any icon on the Ring to open the native in-overlay **Orbital Mini-Ring** directly around that icon (`End task`, `Close all windows`, `Minimize`, `Open file location`, `Run as administrator`, `Pin / Unpin`, `Hide from ring`).
-- **One-Click Corner Pause & Zero-GPU Idle:**
-  Click **`● Active`** in the bottom-left corner of the Settings window to pause/resume the Ring engine instantly. Closing Settings (`X`) destroys the window and all D3D11/D2D1 GPU resources and trims working-set memory (`0%` GPU at idle).
+- **One-Click Corner Pause, In-App Updater & Zero-GPU Idle:**
+  Click **`Active`** in the bottom-left corner of the Settings window to pause/resume the Ring engine instantly, and click **`Check for updates • v5.0`** in the bottom-right corner (or **`Check for Updates`** in the tray menu) to check GitHub Releases and install updates on demand with zero background polling. Closing Settings (`X`) destroys the window and all Settings rendering resources (`0%` GPU at idle).
 - **`Shift` Center-on-Monitor & `Win+Key` Recovery:**
   Hold **`Shift`** while triggering to open the Ring centered on your active monitor. If you bind solo **`Win`** to a profile, pressing any Windows system chord (`Win+I`, `Win+R`, `Win+E`, `Win+Shift+S`, `Win+Arrows`, etc.) while the Ring is open automatically dismisses the Ring and runs the Windows shortcut cleanly.
 
@@ -115,21 +115,21 @@ These built-in workflows are easy to miss at first glance:
 
 ## Active Architecture & Binaries
 
-WinRings v4.2 runs with just **2 runtime binaries** plus a single-file installer (all pure native C++17 `x64`, static `/MT`, zero `.NET`/CLR):
+WinRings v5.0 runs with just **2 runtime binaries** plus a single-file installer (all pure native C++17 `x64`, static `/MT`, zero `.NET`/CLR):
 
 ```mermaid
 flowchart LR
-    Setup["WinRingsSetup.exe<br/>(BCrypt SHA-256 Single-File Installer)"] -->|Installs & Verifies| Host["WinRingsHost.exe<br/>(Supervisor, Tray Icon & On-Demand Settings UI)"]
-    Setup -->|Installs & Verifies| Shell["WinRingsShell.dll<br/>(Explorer In-Process Radial Switcher)"]
+    Setup["WinRingsSetup.exe<br/>(LZMS + BCrypt SHA-256 Single-File Installer)"] -->|Installs & Verifies| Host["WinRingsHost.exe<br/>(Standalone Host, Tray Icon & On-Demand Settings UI)"]
+    Setup -->|Installs & Verifies| Shell["WinRingsShell.dll<br/>(In-Process Radial Switcher Engine)"]
 
-    Host -->|CreateRemoteThread + Attempt Cookie| Shell
-    Host <-->|Direct Single-Hop WM_COPYDATA Delta IPC| Shell
+    Host -->|LoadLibraryExW + WinRingsApi::StartStandalone| Shell
+    Host <-->|In-Process Control & Delta Messaging| Shell
 ```
 
 | Binary | Role |
 | :--- | :--- |
-| **`WinRingsHost.exe`** | Combined user-space host: Explorer injection supervisor, 3-crash-in-180s `CrashGuard` circuit breaker, blue twin-ring tray icon, and on-demand Direct2D Settings window (`General`, `Appearance`, `Profiles`, `0%` GPU when closed). |
-| **`WinRingsShell.dll`** | In-process `explorer.exe` Radial Switcher (`RingOverlay`, `AcrylicBackdrop`, `RingThemeEngine`, `AppIndex`, `DwmThumbPool`, `InputEngine`, `WindowTracker`, `SlotModel`, `DropTarget`, `ContextFlyout`). Exports only `WinRings_GetApi` and `WinRings_RunPreview`. |
+| **`WinRingsHost.exe`** | Combined standalone host: loads `WinRingsShell.dll` directly in-process (zero `explorer.exe` injection, full **WinRust** & custom-shell compatibility), hosts the blue twin-ring tray icon, and runs the on-demand Direct2D Settings window (`General`, `Appearance`, `Profiles`, `0%` GPU when closed). |
+| **`WinRingsShell.dll`** | Standalone Radial Switcher engine running on a dedicated `THREAD_PRIORITY_ABOVE_NORMAL` UI/hook thread (`RingOverlay`, `AcrylicBackdrop`, `RingThemeEngine`, `AppIndex`, `DwmThumbPool`, `InputEngine`, `WindowTracker`, `SlotModel`, `DropTarget`, `ContextFlyout`). Exports only `WinRings_GetApi` and `WinRings_RunPreview`. |
 | **`WinRingsSetup.exe`** | Self-contained per-user installer embedding both runtime binaries as `RT_RCDATA` verified with `BCrypt` SHA-256. |
 
 ---
@@ -146,17 +146,14 @@ flowchart LR
 # Toggle the Radial Ring overlay
 & "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --toggle
 
-# Hot-reload %APPDATA%\WinRings\config.json & profiles\*.json into Explorer
+# Hot-reload %APPDATA%\WinRings\config.json & profiles\*.json into the live Ring engine
 & "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --reload
 
-# Run the standalone Ring Preview Window (without Explorer injection)
+# Run the standalone Ring Preview Window
 & "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --preview
 
-# Run headless supervisor without a system tray icon
+# Run headless without a system tray icon
 & "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --no-tray
-
-# Reset the 3-crash-in-180s safety circuit breaker
-& "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --reset-safety
 
 # Cleanly disarm and exit WinRings
 & "$env:LOCALAPPDATA\Programs\WinRings\WinRingsHost.exe" --exit
@@ -205,12 +202,12 @@ Verifies x64 PE headers, zero CLR imports, `WinRingsShell.dll` exports, `--versi
 ## Documentation Index
 
 - **[AGENTS.md](AGENTS.md)** — Engineering methodology, invariants, verification loop, and context pointers.
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Combined 2-runtime-binary architecture, Explorer injection & `WM_COPYDATA` delta IPC, and active module inventory.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Combined 2-runtime-binary standalone architecture, in-process `WM_COPYDATA` delta IPC, live `SetWinEventHook` window sync, and active module inventory.
 - **[docs/VISUAL_SYSTEM.md](docs/VISUAL_SYSTEM.md)** — Single-HWND GPU-antialiased `TaskbarGlass` (`HostBackdropBrush` + DXGI alpha mask) and `PureMatte` (`MatteDComp`) pipeline, 3D glass bezels, `RingThemeEngine.h`, and `dwmcore`/Direct2D calibration.
 - **[docs/INTERACTION_AND_MATH.md](docs/INTERACTION_AND_MATH.md)** — `InputEngine` triggers, click-vs-drag, `RadialMath.h` corridors/arcs, drag-and-drop workflows, spring-loading, reorder math, and 4-tier search.
 - **[docs/BUILDING_AND_TESTING.md](docs/BUILDING_AND_TESTING.md)** — MSVC x64 build pipeline, 5 verification gates, safe `--preview`/`--open` testing, and `shell_diag.log` diagnostics.
 - **[docs/ROADMAP_AND_IDEAS.md](docs/ROADMAP_AND_IDEAS.md)** — Roadmap and architecture ideas for WinRings v4.1+.
-- **[CHANGELOG.md](CHANGELOG.md)** — Complete release history (`v1.0.0` through `v4.2`).
+- **[CHANGELOG.md](CHANGELOG.md)** — Complete release history (`v1.0.0` through `v5.0`).
 
 ---
 

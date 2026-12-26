@@ -1,26 +1,27 @@
 #include "SettingsWindow.h"
 
 #include <commdlg.h>
-#include <d2d1_1.h>
-#include <d3d11.h>
+#include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
-#include <dxgi1_2.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <uxtheme.h>
 #include <wincodec.h>
 #include <windowsx.h>
+#include <winhttp.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../shared/PipLayoutMath.h"
@@ -28,6 +29,7 @@
 #include "../shared/SettingsLayoutMath.h"
 #include "../shared/SlotMatching.h"
 #include "../shared/TriggerModel.h"
+#include "../shared/UpdateCheckMath.h"
 #include "../shared/WinRingsConfig.h"
 #include "../shared/WinRingsIdentity.h"
 
@@ -38,6 +40,9 @@ namespace winrings::host
         using Microsoft::WRL::ComPtr;
 
         constexpr UINT kTrayCallbackMsg = WM_APP + 100;
+        constexpr UINT kMsgUpdateCheckDone = WM_APP + 110;
+        constexpr UINT kMsgUpdateDownloadProgress = WM_APP + 111;
+        constexpr UINT kMsgUpdateDownloadDone = WM_APP + 112;
         constexpr UINT kTrayIconId = 1;
         constexpr UINT_PTR kTrayRetryTimerId = 101;
         constexpr UINT_PTR kTrayPromoteTimerId = 102;
@@ -81,9 +86,431 @@ namespace winrings::host
             CmdOpenRing = 1002,
             CmdOpenSettings = 1003,
             CmdToggleRunAtStartup = 1004,
-            CmdRestartHook = 1005,
-            CmdExitAll = 1006
+            CmdReloadConfig = 1005,
+            CmdCheckForUpdates = 1006,
+            CmdExitAll = 1007
         };
+
+        struct UpdateCheckResultMsg
+        {
+            bool ok = false;
+            bool upToDate = false;
+            std::wstring tagName;
+            std::wstring downloadUrl;
+            uint64_t assetSize = 0;
+            std::wstring errorText;
+        };
+
+        struct UpdateDownloadResultMsg
+        {
+            bool ok = false;
+            std::wstring setupExePath;
+            std::wstring errorText;
+        };
+
+        bool HasWinRingsDesktopShortcut() noexcept
+        {
+            PWSTR raw = nullptr;
+            if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &raw)) || !raw)
+                return false;
+            std::wstring path = raw;
+            CoTaskMemFree(raw);
+            if (!path.empty() && path.back() != L'\\')
+                path.push_back(L'\\');
+            path += L"WinRings.lnk";
+            const DWORD attrs = GetFileAttributesW(path.c_str());
+            return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        }
+
+        UpdateCheckResultMsg FetchLatestGitHubReleaseSync(const std::shared_ptr<std::atomic<bool>>& cancelFlag)
+        {
+            UpdateCheckResultMsg out{};
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+                return out;
+
+            const std::wstring ua = std::wstring(L"WinRings/") + WINRINGS_PRODUCT_VERSION_SHORT_W;
+            HINTERNET hSession = WinHttpOpen(
+                ua.c_str(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                WINHTTP_NO_PROXY_NAME,
+                WINHTTP_NO_PROXY_BYPASS,
+                0);
+            if (!hSession)
+            {
+                hSession = WinHttpOpen(
+                    ua.c_str(),
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    WINHTTP_NO_PROXY_NAME,
+                    WINHTTP_NO_PROXY_BYPASS,
+                    0);
+            }
+            if (!hSession)
+            {
+                out.errorText = L"Network init failed";
+                return out;
+            }
+
+            WinHttpSetTimeouts(hSession, 8000, 8000, 10000, 15000);
+
+            HINTERNET hConnect = WinHttpConnect(hSession, kUpdateGitHubApiHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
+            HINTERNET hRequest = nullptr;
+            if (hConnect)
+            {
+                hRequest = WinHttpOpenRequest(
+                    hConnect,
+                    L"GET",
+                    kUpdateGitHubLatestPath,
+                    nullptr,
+                    WINHTTP_NO_REFERER,
+                    WINHTTP_DEFAULT_ACCEPT_TYPES,
+                    WINHTTP_FLAG_SECURE);
+            }
+
+            if (!hRequest)
+            {
+                if (hConnect) WinHttpCloseHandle(hConnect);
+                WinHttpCloseHandle(hSession);
+                out.errorText = L"Update check failed";
+                return out;
+            }
+
+            const wchar_t* headers = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+            if (!WinHttpSendRequest(hRequest, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                !WinHttpReceiveResponse(hRequest, nullptr))
+            {
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                WinHttpCloseHandle(hSession);
+                out.errorText = L"Update check failed";
+                return out;
+            }
+
+            DWORD statusCode = 0;
+            DWORD statusSize = sizeof(statusCode);
+            WinHttpQueryHeaders(
+                hRequest,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &statusCode,
+                &statusSize,
+                WINHTTP_NO_HEADER_INDEX);
+
+            if (statusCode != 200)
+            {
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                WinHttpCloseHandle(hSession);
+                if (statusCode == 403 || statusCode == 429)
+                    out.errorText = L"GitHub rate limited";
+                else if (statusCode == 404)
+                    out.errorText = L"No release found";
+                else
+                    out.errorText = L"Update check failed";
+                return out;
+            }
+
+            std::string body;
+            body.reserve(16384);
+            constexpr size_t kMaxJsonBytes = 512u * 1024u;
+            while (body.size() < kMaxJsonBytes)
+            {
+                if (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+                    break;
+                DWORD avail = 0;
+                if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0)
+                    break;
+                const DWORD toRead = (std::min)(avail, static_cast<DWORD>(kMaxJsonBytes - body.size()));
+                const size_t oldSz = body.size();
+                body.resize(oldSz + toRead);
+                DWORD actual = 0;
+                if (!WinHttpReadData(hRequest, body.data() + oldSz, toRead, &actual) || actual == 0)
+                {
+                    body.resize(oldSz);
+                    break;
+                }
+                body.resize(oldSz + actual);
+            }
+
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+                return out;
+
+            const GitHubReleaseInfo rel = ParseGitHubLatestReleaseJson(body);
+            if (!rel.valid)
+            {
+                out.errorText = L"Invalid release data";
+                return out;
+            }
+
+            out.ok = true;
+            out.tagName = FormatDisplayVersionTag(rel.tagName);
+            out.downloadUrl = rel.downloadUrl;
+            out.assetSize = rel.assetSize;
+            out.upToDate = !IsUpdateNewer(WINRINGS_PRODUCT_VERSION_STR_W, rel.tagName);
+            if (!out.upToDate && (out.downloadUrl.empty() || !IsTrustedUpdateDownloadUrl(out.downloadUrl)))
+            {
+                out.ok = false;
+                out.errorText = L"Installer asset missing";
+            }
+            return out;
+        }
+
+        UpdateDownloadResultMsg DownloadUpdateInstallerSync(
+            const std::wstring& downloadUrl,
+            uint64_t expectedSize,
+            HWND notifyHwnd,
+            uint32_t sessionGen,
+            const std::shared_ptr<std::atomic<bool>>& cancelFlag)
+        {
+            UpdateDownloadResultMsg out{};
+            if (!IsTrustedUpdateDownloadUrl(downloadUrl))
+            {
+                out.errorText = L"Untrusted update URL";
+                return out;
+            }
+            const ParsedHttpsUrl parsed = ParseHttpsUrl(downloadUrl);
+            if (!parsed.valid)
+            {
+                out.errorText = L"Invalid update URL";
+                return out;
+            }
+
+            wchar_t tempBase[MAX_PATH]{};
+            if (GetTempPathW(_countof(tempBase), tempBase) == 0)
+            {
+                out.errorText = L"Temp folder error";
+                return out;
+            }
+            std::wstring updateDir = tempBase;
+            if (!updateDir.empty() && updateDir.back() != L'\\')
+                updateDir.push_back(L'\\');
+            updateDir += L"WinRingsUpdate";
+            CreateDirectoryW(updateDir.c_str(), nullptr);
+
+            const std::wstring partPath = updateDir + L"\\WinRingsSetup.exe.part";
+            const std::wstring finalPath = updateDir + L"\\WinRingsSetup.exe";
+            DeleteFileW(partPath.c_str());
+
+            const std::wstring ua = std::wstring(L"WinRings/") + WINRINGS_PRODUCT_VERSION_SHORT_W;
+            HINTERNET hSession = WinHttpOpen(
+                ua.c_str(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                WINHTTP_NO_PROXY_NAME,
+                WINHTTP_NO_PROXY_BYPASS,
+                0);
+            if (!hSession)
+            {
+                hSession = WinHttpOpen(
+                    ua.c_str(),
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    WINHTTP_NO_PROXY_NAME,
+                    WINHTTP_NO_PROXY_BYPASS,
+                    0);
+            }
+            if (!hSession)
+            {
+                out.errorText = L"Download failed";
+                return out;
+            }
+
+            WinHttpSetTimeouts(hSession, 8000, 8000, 15000, 60000);
+            DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+            WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+            HINTERNET hConnect = WinHttpConnect(hSession, parsed.host.c_str(), parsed.port, 0);
+            HINTERNET hRequest = nullptr;
+            if (hConnect)
+            {
+                hRequest = WinHttpOpenRequest(
+                    hConnect,
+                    L"GET",
+                    parsed.pathAndQuery.c_str(),
+                    nullptr,
+                    WINHTTP_NO_REFERER,
+                    WINHTTP_DEFAULT_ACCEPT_TYPES,
+                    WINHTTP_FLAG_SECURE);
+            }
+            if (!hRequest)
+            {
+                if (hConnect) WinHttpCloseHandle(hConnect);
+                WinHttpCloseHandle(hSession);
+                out.errorText = L"Download failed";
+                return out;
+            }
+
+            if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                !WinHttpReceiveResponse(hRequest, nullptr))
+            {
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                WinHttpCloseHandle(hSession);
+                out.errorText = L"Download failed";
+                return out;
+            }
+
+            // Re-verify final redirected URL stays on GitHub's trusted HTTPS hosts.
+            DWORD finalUrlBytes = 0;
+            WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, nullptr, &finalUrlBytes);
+            if (finalUrlBytes >= sizeof(wchar_t) && finalUrlBytes < 8192)
+            {
+                std::wstring finalUrl(finalUrlBytes / sizeof(wchar_t), L'\0');
+                if (WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, finalUrl.data(), &finalUrlBytes))
+                {
+                    while (!finalUrl.empty() && finalUrl.back() == L'\0')
+                        finalUrl.pop_back();
+                    if (!IsTrustedUpdateDownloadUrl(finalUrl))
+                    {
+                        WinHttpCloseHandle(hRequest);
+                        WinHttpCloseHandle(hConnect);
+                        WinHttpCloseHandle(hSession);
+                        out.errorText = L"Untrusted redirect";
+                        return out;
+                    }
+                }
+            }
+
+            DWORD statusCode = 0;
+            DWORD statusSize = sizeof(statusCode);
+            WinHttpQueryHeaders(
+                hRequest,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &statusCode,
+                &statusSize,
+                WINHTTP_NO_HEADER_INDEX);
+            if (statusCode != 200)
+            {
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                WinHttpCloseHandle(hSession);
+                out.errorText = L"Download failed";
+                return out;
+            }
+
+            uint64_t totalExpected = expectedSize;
+            if (totalExpected == 0)
+            {
+                wchar_t lenBuf[32]{};
+                DWORD lenCb = sizeof(lenBuf);
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH,
+                    WINHTTP_HEADER_NAME_BY_INDEX, lenBuf, &lenCb, WINHTTP_NO_HEADER_INDEX))
+                {
+                    totalExpected = _wcstoui64(lenBuf, nullptr, 10);
+                }
+            }
+
+            HANDLE hFile = CreateFileW(
+                partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE)
+            {
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                WinHttpCloseHandle(hSession);
+                out.errorText = L"File write failed";
+                return out;
+            }
+
+            constexpr uint64_t kMaxSetupBytes = 64ull * 1024ull * 1024ull;
+            std::vector<uint8_t> chunk(32768);
+            uint8_t headerProbe[64]{};
+            size_t headerCaptured = 0;
+            uint64_t totalRead = 0;
+            int lastPct = -1;
+            bool ok = true;
+
+            while (ok)
+            {
+                if (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+                {
+                    ok = false;
+                    break;
+                }
+                DWORD avail = 0;
+                if (!WinHttpQueryDataAvailable(hRequest, &avail))
+                {
+                    ok = false;
+                    break;
+                }
+                if (avail == 0)
+                    break;
+
+                const DWORD toRead = (std::min)(avail, static_cast<DWORD>(chunk.size()));
+                DWORD actual = 0;
+                if (!WinHttpReadData(hRequest, chunk.data(), toRead, &actual))
+                {
+                    ok = false;
+                    break;
+                }
+                if (actual == 0)
+                    break;
+
+                if (totalRead + actual > kMaxSetupBytes)
+                {
+                    ok = false;
+                    break;
+                }
+
+                if (headerCaptured < sizeof(headerProbe))
+                {
+                    const size_t take = (std::min)(static_cast<size_t>(actual), sizeof(headerProbe) - headerCaptured);
+                    memcpy(headerProbe + headerCaptured, chunk.data(), take);
+                    headerCaptured += take;
+                }
+
+                DWORD written = 0;
+                if (!WriteFile(hFile, chunk.data(), actual, &written, nullptr) || written != actual)
+                {
+                    ok = false;
+                    break;
+                }
+                totalRead += actual;
+
+                if (totalExpected > 0 && notifyHwnd)
+                {
+                    const int pct = static_cast<int>((std::min)(100ull, (totalRead * 100ull) / totalExpected));
+                    if (pct != lastPct && (pct == 100 || lastPct < 0 || pct - lastPct >= 2))
+                    {
+                        lastPct = pct;
+                        PostMessageW(notifyHwnd, kMsgUpdateDownloadProgress,
+                            static_cast<WPARAM>(sessionGen), static_cast<LPARAM>(pct));
+                    }
+                }
+            }
+
+            CloseHandle(hFile);
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+
+            if (!ok || (cancelFlag && cancelFlag->load(std::memory_order_acquire)))
+            {
+                DeleteFileW(partPath.c_str());
+                out.errorText = L"Download failed";
+                return out;
+            }
+
+            if (!IsValidPeExecutablePrefix(headerProbe, headerCaptured) ||
+                (expectedSize > 0 && totalRead != expectedSize))
+            {
+                DeleteFileW(partPath.c_str());
+                out.errorText = L"Corrupted download";
+                return out;
+            }
+
+            if (!MoveFileExW(partPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                DeleteFileW(partPath.c_str());
+                out.errorText = L"File write failed";
+                return out;
+            }
+
+            out.ok = true;
+            out.setupExePath = finalPath;
+            return out;
+        }
 
         constexpr wchar_t kStartupRunSubkey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         constexpr wchar_t kStartupApprovedSubkey[] =
@@ -512,6 +939,7 @@ namespace winrings::host
             std::vector<HitRect> sidebarProfileRenameBtn;
 
             HitRect footerStatusPill{ 10.0f, 526.0f, 134.0f, 554.0f };
+            HitRect footerUpdateBtn{};
 
             // Tab 0: General (left column 178..466 + right PIP preview stage 480..826)
             HitRect addTriggerBtn{ 412.0f, 14.0f, 466.0f, 36.0f };
@@ -538,10 +966,10 @@ namespace winrings::host
             HitRect sliderTrack[3]{};
 
             // Tab 2: Profiles (left column 178..466)
-            HitRect openConfigBtn{ 378.0f, 16.0f, 434.0f, 40.0f };
-            HitRect profileResetBtn{ 440.0f, 16.0f, 466.0f, 40.0f };
+            HitRect openConfigBtn{ 378.0f, 14.0f, 434.0f, 36.0f };
+            HitRect profileResetBtn{ 440.0f, 14.0f, 466.0f, 36.0f };
             HitRect profileDeleteBtn{};
-            HitRect profileRunningRow{ 178.0f, 48.0f, 466.0f, 88.0f };
+            HitRect profileRunningRow{ 178.0f, 40.0f, 466.0f, 84.0f };
             HitRect addAppBtn{ 188.0f, 132.0f, 274.0f, 158.0f };
             HitRect addFolderBtn{ 279.0f, 132.0f, 365.0f, 158.0f };
             HitRect addLinkBtn{ 370.0f, 132.0f, 456.0f, 158.0f };
@@ -590,6 +1018,7 @@ namespace winrings::host
         bool minimized = false;
         bool dirty = false;
         bool livePreviewSent = false;
+        bool previewMayBeOpen = false;
         POINT lastPreviewAnchor{ 0, 0 };
         std::wstring lastPreviewProfileId;
         uint64_t lastDiskConfigStamp = 0;
@@ -601,6 +1030,7 @@ namespace winrings::host
         int hoverSidebarProf = -1;
         int hoverSidebarRename = -1;
         bool hoverStatusPill = false;
+        bool hoverUpdateBtn = false;
         bool hoverConfigBtn = false;
         bool hoverProfileResetBtn = false;
         bool hoverProfileDeleteBtn = false;
@@ -634,14 +1064,21 @@ namespace winrings::host
         SlotKind editSlotKind = SlotKind::App;
         std::wstring editSlotTarget;
 
-        // On-demand Direct3D / Direct2D / DirectWrite resources (only alive while uiHwnd exists)
-        ComPtr<ID3D11Device> d3dDevice;
-        ComPtr<IDXGIDevice> dxgiDevice;
-        ComPtr<ID2D1Factory1> d2dFactory;
-        ComPtr<ID2D1Device> d2dDevice;
-        ComPtr<ID2D1DeviceContext> d2dCtx;
-        ComPtr<IDXGISwapChain1> swapChain;
-        ComPtr<ID2D1Bitmap1> targetBmp;
+        // On-demand GitHub Releases updater state (idle/unloaded when Settings is closed)
+        UpdateUiState updateState = UpdateUiState::Idle;
+        std::wstring updateLatestTag;
+        std::wstring updateDownloadUrl;
+        uint64_t updateAssetSize = 0;
+        int updateDownloadPct = -1;
+        std::wstring updateErrorText;
+        uint32_t updateSessionGen = 0;
+        std::shared_ptr<std::atomic<bool>> updateCancelFlag;
+
+        // On-demand software Direct2D / DirectWrite resources (only alive while uiHwnd exists;
+        // zero D3D11/GPU device creation -> instant first open and 0% GPU / 0 MB VRAM).
+        ComPtr<ID2D1Factory> d2dFactory;
+        ComPtr<ID2D1HwndRenderTarget> d2dCtx;
+        ComPtr<ID2D1SolidColorBrush> solidBrush;
         ComPtr<IDWriteFactory> dwrite;
         ComPtr<IDWriteTextFormat> fmtBrand;
         ComPtr<IDWriteTextFormat> fmtLogo;
@@ -650,10 +1087,33 @@ namespace winrings::host
         ComPtr<IDWriteTextFormat> fmtBody;
         ComPtr<IDWriteTextFormat> fmtCenter;
         ComPtr<IDWriteTextFormat> fmtCaption;
+        ComPtr<IDWriteTextFormat> fmtFooter;
         ComPtr<IDWriteTextFormat> fmtSmallCenter;
         ComPtr<IDWriteTextFormat> fmtWrap;
         int swapW = 0;
         int swapH = 0;
+
+        // Cached footer text widths so WM_MOUSEMOVE never creates IDWriteTextLayout objects.
+        mutable std::wstring footerCacheStatusKey;
+        mutable std::wstring footerCacheUpdKey;
+        mutable float footerCacheStatusW = 0.0f;
+        mutable float footerCacheVerW = 0.0f;
+        mutable float footerCacheSepW = 0.0f;
+        mutable float footerCacheUpdW = 0.0f;
+
+        struct BrushRef
+        {
+            ID2D1SolidColorBrush* ptr = nullptr;
+            ID2D1SolidColorBrush* Get() const noexcept { return ptr; }
+            explicit operator bool() const noexcept { return ptr != nullptr; }
+        };
+
+        BrushRef Brush(D2D1_COLOR_F c) const noexcept
+        {
+            if (solidBrush)
+                solidBrush->SetColor(c);
+            return BrushRef{ solidBrush.Get() };
+        }
 
         static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
@@ -765,8 +1225,7 @@ namespace winrings::host
             const wchar_t* statusStr = L"Ring Engine: Stopped";
             if (mode == EngineMode::Active) statusStr = L"Ring Engine: Active";
             else if (mode == EngineMode::Paused) statusStr = L"Ring Engine: Paused";
-            else if (mode == EngineMode::Starting) statusStr = L"Ring Engine: Connecting...";
-            else if (mode == EngineMode::SafetyLocked) statusStr = L"Ring Engine: Safety Locked";
+            else if (mode == EngineMode::Starting) statusStr = L"Ring Engine: Starting...";
             else if (mode == EngineMode::PreviewOnly) statusStr = L"Ring Engine: Preview Mode";
 
             AppendMenuW(menu, MF_STRING | MF_GRAYED, CmdHeaderStatus, statusStr);
@@ -776,8 +1235,6 @@ namespace winrings::host
                 AppendMenuW(menu, MF_STRING, CmdTogglePauseOrStart, L"Pause Ring");
             else if (mode == EngineMode::Paused)
                 AppendMenuW(menu, MF_STRING, CmdTogglePauseOrStart, L"Resume Ring");
-            else if (mode == EngineMode::SafetyLocked)
-                AppendMenuW(menu, MF_STRING, CmdTogglePauseOrStart, L"Reset Safety && Start");
 
             AppendMenuW(menu, MF_STRING | (mode == EngineMode::Active ? 0u : MF_GRAYED), CmdOpenRing, L"Open Ring Now");
             AppendMenuW(menu, MF_STRING, CmdOpenSettings, L"Open WinRings Settings");
@@ -785,7 +1242,8 @@ namespace winrings::host
             const bool runAtStartup = IsRunAtStartupEnabled();
             AppendMenuW(menu, MF_STRING | (runAtStartup ? MF_CHECKED : MF_UNCHECKED),
                 CmdToggleRunAtStartup, L"Run when my computer starts");
-            AppendMenuW(menu, MF_STRING, CmdRestartHook, L"Reload Config && Ring Hook");
+            AppendMenuW(menu, MF_STRING, CmdReloadConfig, L"Reload Config");
+            AppendMenuW(menu, MF_STRING, CmdCheckForUpdates, L"Check for Updates");
             AppendMenuW(menu, MF_STRING, CmdExitAll, L"Exit WinRings");
 
             SetMenuDefaultItem(menu, CmdOpenSettings, FALSE);
@@ -808,8 +1266,6 @@ namespace winrings::host
                     bridge.setPaused(true);
                 else if (mode == EngineMode::Paused && bridge.setPaused)
                     bridge.setPaused(false);
-                else if (mode == EngineMode::SafetyLocked && bridge.resetSafetyAndStart)
-                    bridge.resetSafetyAndStart();
                 NotifyStatus();
                 break;
             case CmdOpenRing:
@@ -822,10 +1278,14 @@ namespace winrings::host
             case CmdToggleRunAtStartup:
                 SetRunAtStartupEnabled(!runAtStartup);
                 break;
-            case CmdRestartHook:
-                if (bridge.restartHook)
-                    bridge.restartHook();
+            case CmdReloadConfig:
+                if (bridge.reloadConfig)
+                    bridge.reloadConfig();
                 NotifyStatus();
+                break;
+            case CmdCheckForUpdates:
+                OpenWindow(true);
+                StartUpdateCheck();
                 break;
             case CmdExitAll:
                 CloseWindow();
@@ -900,6 +1360,7 @@ namespace winrings::host
                 {
                     if (!livePreviewSent || sendLook)
                         SendDelta(MakeLookDelta(config));
+                    previewMayBeOpen = true;
                     if (SendDelta(MakePreviewDelta(true, anchor.x, anchor.y, selectedProfileId)))
                     {
                         livePreviewSent = true;
@@ -908,10 +1369,11 @@ namespace winrings::host
                     }
                 }
             }
-            else if (livePreviewSent)
+            else if (ShouldSendLivePreviewHide(livePreviewSent, previewMayBeOpen))
             {
                 SendDelta(MakePreviewDelta(false, 0, 0, selectedProfileId));
                 livePreviewSent = false;
+                previewMayBeOpen = false;
                 lastPreviewProfileId.clear();
             }
 
@@ -922,15 +1384,24 @@ namespace winrings::host
         {
             if (!target || !IsWindow(target))
                 return;
-            if (SetForegroundWindow(target) && GetForegroundWindow() == target)
+            if (SetForegroundWindow(target))
+                return;
+            INPUT unlockTap[2]{};
+            unlockTap[0].type = INPUT_KEYBOARD;
+            unlockTap[0].ki.wVk = 0xE8;
+            unlockTap[0].ki.dwExtraInfo = 0x5752494Eu;
+            unlockTap[1].type = INPUT_KEYBOARD;
+            unlockTap[1].ki.wVk = 0xE8;
+            unlockTap[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            unlockTap[1].ki.dwExtraInfo = 0x5752494Eu;
+            SendInput(2, unlockTap, sizeof(INPUT));
+            if (SetForegroundWindow(target))
                 return;
             HWND fg = GetForegroundWindow();
             const DWORD curTid = GetCurrentThreadId();
             const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
             const bool attached = (fgTid != 0 && fgTid != curTid) &&
                 (AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
-            BringWindowToTop(target);
-            SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             SetForegroundWindow(target);
             if (attached)
                 AttachThreadInput(curTid, fgTid, FALSE);
@@ -977,6 +1448,7 @@ namespace winrings::host
 
             dirty = false;
             livePreviewSent = false;
+            previewMayBeOpen = false;
             lastPreviewProfileId.clear();
             windowActive = true;
             minimized = false;
@@ -987,6 +1459,7 @@ namespace winrings::host
             hoverSidebarProf = -1;
             hoverSidebarRename = -1;
             hoverStatusPill = false;
+            hoverUpdateBtn = false;
             hoverConfigBtn = false;
             hoverProfileResetBtn = false;
             hoverProfileDeleteBtn = false;
@@ -1052,15 +1525,18 @@ namespace winrings::host
                 return;
             }
 
+            // Paint Frame 0 before ShowWindow so Settings opens already rendered with zero blank flash.
+            Render();
+            ValidateRect(uiHwnd, nullptr);
             ShowWindow(uiHwnd, activate ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
             if (activate)
                 ForceWindowToForeground(uiHwnd);
-            Render();
             SyncLiveRingPreview();
         }
 
         void CloseWindow()
         {
+            CancelUpdateWork(true);
             CancelCapture();
             inlineForm = ProfileInlineForm::None;
             windowActive = false;
@@ -1069,10 +1545,11 @@ namespace winrings::host
             if (uiHwnd && IsWindow(uiHwnd))
                 KillTimer(uiHwnd, kCaretBlinkTimerId);
 
-            if (livePreviewSent)
+            if (ShouldSendLivePreviewHide(livePreviewSent, previewMayBeOpen))
             {
                 SendDelta(MakePreviewDelta(false, 0, 0, selectedProfileId));
                 livePreviewSent = false;
+                previewMayBeOpen = false;
                 lastPreviewProfileId.clear();
             }
 
@@ -1096,9 +1573,6 @@ namespace winrings::host
                 DestroyWindow(doomed);
             }
             uiHwnd = nullptr;
-
-            // Trim idle working set so hidden tray host uses minimal memory and 0% GPU.
-            SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         }
 
         void NotifyStatus()
@@ -1107,7 +1581,7 @@ namespace winrings::host
             {
                 lastPreviewProfileId.clear();
                 SyncLiveRingPreview();
-                Invalidate();
+                InvalidateNow();
             }
         }
 
@@ -1131,28 +1605,35 @@ namespace winrings::host
         bool InitGraphics(int wPx, int hPx)
         {
             ReleaseGraphics();
-
-            const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            const D3D_DRIVER_TYPE drivers[] = { D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP };
-            HRESULT hr = E_FAIL;
-            for (D3D_DRIVER_TYPE drv : drivers)
-            {
-                hr = D3D11CreateDevice(nullptr, drv, nullptr, flags, nullptr, 0,
-                    D3D11_SDK_VERSION, d3dDevice.ReleaseAndGetAddressOf(), nullptr, nullptr);
-                if (SUCCEEDED(hr))
-                    break;
-            }
-            if (FAILED(hr) || !d3dDevice || FAILED(d3dDevice.As(&dxgiDevice)) || !dxgiDevice)
+            if (!uiHwnd)
                 return false;
 
-            D2D1_FACTORY_OPTIONS opts{};
-            if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
-                &opts, reinterpret_cast<void**>(d2dFactory.ReleaseAndGetAddressOf()))))
+            wPx = (std::max)(1, wPx);
+            hPx = (std::max)(1, hPx);
+
+            if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory.ReleaseAndGetAddressOf())) ||
+                !d2dFactory)
                 return false;
-            if (FAILED(d2dFactory->CreateDevice(dxgiDevice.Get(), d2dDevice.ReleaseAndGetAddressOf())))
+
+            const D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                96.0f,
+                96.0f);
+            const D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
+                uiHwnd,
+                D2D1::SizeU(static_cast<UINT32>(wPx), static_cast<UINT32>(hPx)),
+                D2D1_PRESENT_OPTIONS_IMMEDIATELY);
+            if (FAILED(d2dFactory->CreateHwndRenderTarget(rtProps, hwndProps, d2dCtx.ReleaseAndGetAddressOf())) ||
+                !d2dCtx)
                 return false;
-            if (FAILED(d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2dCtx.ReleaseAndGetAddressOf())))
-                return false;
+
+            d2dCtx->CreateSolidColorBrush(RgbF(255, 255, 255), solidBrush.ReleaseAndGetAddressOf());
+            footerCacheStatusKey.clear();
+            footerCacheUpdKey.clear();
+            footerCacheVerW = 0.0f;
+            footerCacheSepW = 0.0f;
+
             if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                 reinterpret_cast<IUnknown**>(dwrite.ReleaseAndGetAddressOf()))))
                 return false;
@@ -1177,7 +1658,8 @@ namespace winrings::host
             mkFmt(L"Segoe UI Variable Text", 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtBold);
             mkFmt(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, fmtBody);
             mkFmt(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fmtCenter);
-            mkFmt(L"Segoe UI Variable Text", 10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtCaption);
+            mkFmt(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtCaption);
+            mkFmt(L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, fmtFooter);
             mkFmt(L"Segoe UI Variable Text", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, fmtSmallCenter);
 
             dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
@@ -1190,7 +1672,9 @@ namespace winrings::host
             }
 
             LoadLogoBitmap();
-            return ResizeSwapChain(wPx, hPx);
+            swapW = wPx;
+            swapH = hPx;
+            return true;
         }
 
         void LoadLogoBitmap()
@@ -1232,56 +1716,14 @@ namespace winrings::host
 
         bool ResizeSwapChain(int wPx, int hPx)
         {
-            if (!dxgiDevice || !d2dCtx || !uiHwnd)
+            if (!d2dCtx || !uiHwnd)
                 return false;
             wPx = (std::max)(1, wPx);
             hPx = (std::max)(1, hPx);
-            if (swapChain && swapW == wPx && swapH == hPx && targetBmp)
+            if (swapW == wPx && swapH == hPx)
                 return true;
-
-            d2dCtx->SetTarget(nullptr);
-            targetBmp.Reset();
-
-            if (!swapChain)
-            {
-                ComPtr<IDXGIAdapter> adapter;
-                ComPtr<IDXGIFactory2> factory;
-                if (FAILED(dxgiDevice->GetAdapter(adapter.GetAddressOf())) ||
-                    FAILED(adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf()))))
-                    return false;
-
-                DXGI_SWAP_CHAIN_DESC1 desc{};
-                desc.Width = static_cast<UINT>(wPx);
-                desc.Height = static_cast<UINT>(hPx);
-                desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                desc.SampleDesc.Count = 1;
-                desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-                desc.BufferCount = 2;
-                desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-                desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-
-                if (FAILED(factory->CreateSwapChainForHwnd(d3dDevice.Get(), uiHwnd, &desc, nullptr, nullptr,
-                    swapChain.ReleaseAndGetAddressOf())))
-                    return false;
-            }
-            else
-            {
-                if (FAILED(swapChain->ResizeBuffers(2, static_cast<UINT>(wPx), static_cast<UINT>(hPx),
-                    DXGI_FORMAT_B8G8R8A8_UNORM, 0)))
-                    return false;
-            }
-
-            ComPtr<IDXGISurface> surf;
-            if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(surf.GetAddressOf()))))
+            if (FAILED(d2dCtx->Resize(D2D1::SizeU(static_cast<UINT32>(wPx), static_cast<UINT32>(hPx)))))
                 return false;
-            D2D1_BITMAP_PROPERTIES1 bp{};
-            bp.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
-            bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
-            bp.dpiX = 96.0f;
-            bp.dpiY = 96.0f;
-            if (FAILED(d2dCtx->CreateBitmapFromDxgiSurface(surf.Get(), &bp, targetBmp.ReleaseAndGetAddressOf())))
-                return false;
-
             swapW = wPx;
             swapH = hPx;
             return true;
@@ -1289,11 +1731,9 @@ namespace winrings::host
 
         void ReleaseGraphics() noexcept
         {
-            if (d2dCtx) d2dCtx->SetTarget(nullptr);
-            targetBmp.Reset();
-            swapChain.Reset();
             fmtWrap.Reset();
             fmtSmallCenter.Reset();
+            fmtFooter.Reset();
             fmtCaption.Reset();
             fmtCenter.Reset();
             fmtBody.Reset();
@@ -1302,11 +1742,13 @@ namespace winrings::host
             fmtLogo.Reset();
             logoBmp.Reset();
             dwrite.Reset();
+            solidBrush.Reset();
             d2dCtx.Reset();
-            d2dDevice.Reset();
             d2dFactory.Reset();
-            dxgiDevice.Reset();
-            d3dDevice.Reset();
+            footerCacheStatusKey.clear();
+            footerCacheUpdKey.clear();
+            footerCacheVerW = 0.0f;
+            footerCacheSepW = 0.0f;
             swapW = 0;
             swapH = 0;
         }
@@ -1315,6 +1757,170 @@ namespace winrings::host
         {
             if (uiHwnd && IsWindow(uiHwnd))
                 InvalidateRect(uiHwnd, nullptr, FALSE);
+        }
+
+        void InvalidateNow() noexcept
+        {
+            if (uiHwnd && IsWindow(uiHwnd))
+            {
+                InvalidateRect(uiHwnd, nullptr, FALSE);
+                UpdateWindow(uiHwnd);
+            }
+        }
+
+        float MeasureTextWidthDip(IDWriteTextFormat* fmt, const std::wstring& text) const noexcept
+        {
+            if (!dwrite || !fmt || text.empty())
+                return static_cast<float>(text.size()) * 6.4f;
+            ComPtr<IDWriteTextLayout> layout;
+            if (FAILED(dwrite->CreateTextLayout(
+                    text.c_str(), static_cast<UINT32>(text.size()), fmt, 500.0f, 32.0f, layout.GetAddressOf())) ||
+                !layout)
+            {
+                return static_cast<float>(text.size()) * 6.4f;
+            }
+            DWRITE_TEXT_METRICS tm{};
+            if (FAILED(layout->GetMetrics(&tm)))
+                return static_cast<float>(text.size()) * 6.4f;
+            return tm.widthIncludingTrailingWhitespace;
+        }
+
+        void CancelUpdateWork(bool resetUiState)
+        {
+            ++updateSessionGen;
+            if (updateCancelFlag)
+            {
+                updateCancelFlag->store(true, std::memory_order_release);
+                updateCancelFlag.reset();
+            }
+            if (resetUiState)
+            {
+                updateState = UpdateUiState::Idle;
+                updateLatestTag.clear();
+                updateDownloadUrl.clear();
+                updateAssetSize = 0;
+                updateDownloadPct = -1;
+                updateErrorText.clear();
+            }
+        }
+
+        void StartUpdateCheck()
+        {
+            if (!uiHwnd || !IsWindow(uiHwnd))
+                return;
+            if (updateState == UpdateUiState::Checking ||
+                updateState == UpdateUiState::Downloading ||
+                updateState == UpdateUiState::Installing)
+            {
+                return;
+            }
+
+            CancelUpdateWork(false);
+            updateState = UpdateUiState::Checking;
+            updateErrorText.clear();
+            updateDownloadPct = -1;
+            const uint32_t gen = updateSessionGen;
+            auto cancel = std::make_shared<std::atomic<bool>>(false);
+            updateCancelFlag = cancel;
+            HWND targetHwnd = uiHwnd;
+            InvalidateNow();
+
+            std::thread([targetHwnd, gen, cancel]() {
+                auto result = std::make_unique<UpdateCheckResultMsg>(FetchLatestGitHubReleaseSync(cancel));
+                if (cancel->load(std::memory_order_acquire))
+                    return;
+                auto* raw = result.release();
+                if (!PostMessageW(targetHwnd, kMsgUpdateCheckDone,
+                        static_cast<WPARAM>(gen), reinterpret_cast<LPARAM>(raw)))
+                {
+                    delete raw;
+                }
+            }).detach();
+        }
+
+        void StartUpdateDownloadAndInstall()
+        {
+            if (!uiHwnd || !IsWindow(uiHwnd) || updateState != UpdateUiState::UpdateAvailable)
+                return;
+            if (updateDownloadUrl.empty() || !IsTrustedUpdateDownloadUrl(updateDownloadUrl))
+            {
+                updateState = UpdateUiState::Error;
+                updateErrorText = L"Installer asset missing";
+                Invalidate();
+                return;
+            }
+
+            CancelUpdateWork(false);
+            updateState = UpdateUiState::Downloading;
+            updateDownloadPct = 0;
+            updateErrorText.clear();
+            const uint32_t gen = updateSessionGen;
+            auto cancel = std::make_shared<std::atomic<bool>>(false);
+            updateCancelFlag = cancel;
+            HWND targetHwnd = uiHwnd;
+            const std::wstring url = updateDownloadUrl;
+            const uint64_t expectedSize = updateAssetSize;
+            Invalidate();
+
+            std::thread([targetHwnd, gen, cancel, url, expectedSize]() {
+                auto result = std::make_unique<UpdateDownloadResultMsg>(
+                    DownloadUpdateInstallerSync(url, expectedSize, targetHwnd, gen, cancel));
+                if (cancel->load(std::memory_order_acquire))
+                    return;
+                auto* raw = result.release();
+                if (!PostMessageW(targetHwnd, kMsgUpdateDownloadDone,
+                        static_cast<WPARAM>(gen), reinterpret_cast<LPARAM>(raw)))
+                {
+                    delete raw;
+                }
+            }).detach();
+        }
+
+        void LaunchDownloadedUpdateInstaller(const std::wstring& setupExePath)
+        {
+            // Flush any unsaved settings before WinRingsSetup.exe cleanly replaces WinRingsHost.exe.
+            if (dirty)
+            {
+                SwitcherConfig diskCfg;
+                if (SwitcherConfig::LoadFromFile(SwitcherConfig::ConfigPath(), diskCfg))
+                    MergeExternalConfigIntoSettings(config, diskCfg, true, &selectedProfileId);
+                config.PullFromDefaultProfileMirror();
+                config.Save();
+                lastDiskConfigStamp = ComputeConfigDiskStamp();
+                dirty = false;
+            }
+
+            const std::wstring cmd = BuildSilentUpdateCommandLine(
+                setupExePath,
+                IsRunAtStartupEnabled(),
+                HasWinRingsDesktopShortcut());
+            std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+            cmdBuf.push_back(L'\0');
+
+            wchar_t tempDir[MAX_PATH]{};
+            GetTempPathW(_countof(tempDir), tempDir);
+
+            STARTUPINFOW si{ sizeof(si) };
+            PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(
+                    setupExePath.c_str(),
+                    cmdBuf.data(),
+                    nullptr,
+                    nullptr,
+                    FALSE,
+                    DETACHED_PROCESS,
+                    nullptr,
+                    tempDir[0] ? tempDir : nullptr,
+                    &si,
+                    &pi))
+            {
+                updateState = UpdateUiState::Error;
+                updateErrorText = L"Install launch failed";
+                Invalidate();
+                return;
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
         }
 
         float ComputeTriggersContentHeight() const noexcept
@@ -1579,14 +2185,14 @@ namespace winrings::host
             config.SyncLegacyTriggerMirrors();
             dirty = true;
             SendDelta(MakeTriggersDelta(config));
-            Invalidate();
+            InvalidateNow();
         }
 
         void CommitGesturesDelta()
         {
             dirty = true;
             SendDelta(MakeGesturesDelta(config));
-            Invalidate();
+            InvalidateNow();
         }
 
         void CommitLookDelta()
@@ -1595,7 +2201,7 @@ namespace winrings::host
             SendDelta(MakeLookDelta(config));
             if (!livePreviewSent)
                 SyncLiveRingPreview();
-            Invalidate();
+            InvalidateNow();
         }
 
         void CommitProfileEdit()
@@ -1607,7 +2213,7 @@ namespace winrings::host
             ClampPinsScroll();
             SendDelta(MakeReloadFromDiskDelta(selectedProfileId));
             SyncLiveRingPreview();
-            Invalidate();
+            InvalidateNow();
         }
 
         WindowLayout ComputeLayout() const
@@ -1631,11 +2237,40 @@ namespace winrings::host
                 };
             }
 
-            // Footer clickable status pill
+            // Footer clickable status text (left) & update link ("Check for updates • v4.2", right)
             {
+                IDWriteTextFormat* fFmt = fmtFooter ? fmtFooter.Get() : fmtCaption.Get();
                 const EngineMode mode = CurrentEngineMode();
-                const float pillR = (mode == EngineMode::SafetyLocked) ? 248.0f : 134.0f;
-                lo.footerStatusPill = HitRect{ 10.0f, 526.0f, pillR, 554.0f };
+                const wchar_t* stText = L"Stopped";
+                if (mode == EngineMode::Active) stText = L"Active";
+                else if (mode == EngineMode::Paused) stText = L"Paused";
+                else if (mode == EngineMode::Starting) stText = L"Starting\u2026";
+                else if (mode == EngineMode::PreviewOnly) stText = L"Preview mode";
+
+                if (footerCacheStatusKey != stText)
+                {
+                    footerCacheStatusKey = stText;
+                    footerCacheStatusW = MeasureTextWidthDip(fFmt, footerCacheStatusKey);
+                }
+                lo.footerStatusPill = HitRect{ 14.0f, kFooterTop + 6.0f, 34.0f + footerCacheStatusW + 6.0f, kWinH - 6.0f };
+
+                const std::wstring verStr = std::wstring(L"v") + WINRINGS_PRODUCT_VERSION_SHORT_W;
+                const std::wstring sepStr = L" \u2022 ";
+                const std::wstring updStr = FormatUpdateFooterLabel(
+                    updateState, updateLatestTag, updateDownloadPct, updateErrorText);
+                if (footerCacheVerW <= 0.0f)
+                    footerCacheVerW = MeasureTextWidthDip(fFmt, verStr);
+                if (footerCacheSepW <= 0.0f)
+                    footerCacheSepW = MeasureTextWidthDip(fFmt, sepStr);
+                if (footerCacheUpdKey != updStr)
+                {
+                    footerCacheUpdKey = updStr;
+                    footerCacheUpdW = MeasureTextWidthDip(fFmt, footerCacheUpdKey);
+                }
+                const float rightEdge = kWinW - 18.0f;
+                const float updRight = rightEdge - footerCacheVerW - footerCacheSepW;
+                const float updLeft = (std::max)(lo.footerStatusPill.r + 16.0f, updRight - footerCacheUpdW);
+                lo.footerUpdateBtn = HitRect{ updLeft - 2.0f, kFooterTop + 6.0f, updRight + 2.0f, kWinH - 6.0f };
             }
 
             // General left column (x = 178..466, matching Appearance & Profiles)
@@ -1689,12 +2324,12 @@ namespace winrings::host
             for (int i = 0; i < 2; ++i)
             {
                 const float x0 = 178.0f + static_cast<float>(i) * 147.0f;
-                lo.texCard[i] = HitRect{ x0, 36.0f, x0 + 141.0f, 88.0f };
+                lo.texCard[i] = HitRect{ x0, 40.0f, x0 + 141.0f, 90.0f };
             }
             for (int i = 0; i < 3; ++i)
             {
                 const float x0 = 178.0f + static_cast<float>(i) * 98.0f;
-                lo.modeChip[i] = HitRect{ x0, 118.0f, x0 + 92.0f, 144.0f };
+                lo.modeChip[i] = HitRect{ x0, 120.0f, x0 + 92.0f, 146.0f };
             }
             for (int i = 0; i < 8; ++i)
             {
@@ -1719,14 +2354,14 @@ namespace winrings::host
                 const bool isSMenu = (_wcsicmp(activeProf.id.c_str(), L"SMenu") == 0);
                 if (ShouldShowProfileDeleteAction(isDefault, isSMenu))
                 {
-                    lo.openConfigBtn = HitRect{ 346.0f, 16.0f, 402.0f, 40.0f };
-                    lo.profileResetBtn = HitRect{ 408.0f, 16.0f, 434.0f, 40.0f };
-                    lo.profileDeleteBtn = HitRect{ 440.0f, 16.0f, 466.0f, 40.0f };
+                    lo.openConfigBtn = HitRect{ 346.0f, 14.0f, 402.0f, 36.0f };
+                    lo.profileResetBtn = HitRect{ 408.0f, 14.0f, 434.0f, 36.0f };
+                    lo.profileDeleteBtn = HitRect{ 440.0f, 14.0f, 466.0f, 36.0f };
                 }
                 else
                 {
-                    lo.openConfigBtn = HitRect{ 378.0f, 16.0f, 434.0f, 40.0f };
-                    lo.profileResetBtn = HitRect{ 440.0f, 16.0f, 466.0f, 40.0f };
+                    lo.openConfigBtn = HitRect{ 378.0f, 14.0f, 434.0f, 36.0f };
+                    lo.profileResetBtn = HitRect{ 440.0f, 14.0f, 466.0f, 36.0f };
                     lo.profileDeleteBtn = HitRect{};
                 }
 
@@ -1751,11 +2386,7 @@ namespace winrings::host
 
         void DrawTogglePill(float x, float y, bool on, D2D1_COLOR_F accent, bool enabled = true)
         {
-            auto mk = [&](D2D1_COLOR_F c) {
-                ComPtr<ID2D1SolidColorBrush> br;
-                d2dCtx->CreateSolidColorBrush(c, br.GetAddressOf());
-                return br;
-            };
+            auto mk = [&](D2D1_COLOR_F c) { return Brush(c); };
             constexpr float w = 36.0f;
             constexpr float h = 20.0f;
             const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), 10.0f, 10.0f);
@@ -1875,7 +2506,7 @@ namespace winrings::host
                         logoBmp.Get(),
                         &logoDst,
                         1.0f,
-                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         nullptr);
                     return;
                 }
@@ -1995,11 +2626,7 @@ namespace winrings::host
 
         void RenderSidebarAndFooter(const WindowLayout& lo, const SwitcherConfig& eff, D2D1_COLOR_F accentCol)
         {
-            auto mk = [&](D2D1_COLOR_F c) {
-                ComPtr<ID2D1SolidColorBrush> br;
-                d2dCtx->CreateSolidColorBrush(c, br.GetAddressOf());
-                return br;
-            };
+            auto mk = [&](D2D1_COLOR_F c) { return Brush(c); };
 
             // Sidebar surface
             if (auto b = mk(RgbF(27, 27, 31)))
@@ -2134,65 +2761,93 @@ namespace winrings::host
                 }
             }
 
-            // Bottom Footer Bar
+            // Bottom Footer Bar (clean text-only links matching version intensity — zero button boxes)
             if (auto b = mk(RgbF(22, 22, 26)))
                 d2dCtx->FillRectangle(D2D1::RectF(0.0f, kFooterTop, kWinW, kWinH), b.Get());
             if (auto b = mk(RgbF(44, 44, 52)))
                 d2dCtx->DrawLine(D2D1::Point2F(0.0f, kFooterTop), D2D1::Point2F(kWinW, kFooterTop), b.Get(), 1.0f);
+
+            const D2D1_COLOR_F footerMuted = RgbF(132, 132, 144);
+            const D2D1_COLOR_F footerHover = RgbF(236, 236, 244);
+            const float footerMidY = (kFooterTop + kWinH) * 0.5f;
 
             const EngineMode mode = CurrentEngineMode();
             D2D1_COLOR_F dotCol = RgbF(160, 160, 170);
             const wchar_t* stText = L"Stopped";
             if (mode == EngineMode::Active) { dotCol = RgbF(52, 211, 153); stText = L"Active"; }
             else if (mode == EngineMode::Paused) { dotCol = RgbF(251, 191, 36); stText = L"Paused"; }
-            else if (mode == EngineMode::Starting) { dotCol = RgbF(251, 191, 36); stText = L"Connecting..."; }
-            else if (mode == EngineMode::SafetyLocked) { dotCol = RgbF(248, 113, 113); stText = L"Safety Locked (Click to Reset)"; }
-            else if (mode == EngineMode::PreviewOnly) { dotCol = accentCol; stText = L"Preview Mode"; }
+            else if (mode == EngineMode::Starting) { dotCol = RgbF(251, 191, 36); stText = L"Starting\u2026"; }
+            else if (mode == EngineMode::PreviewOnly) { dotCol = accentCol; stText = L"Preview mode"; }
 
             const bool statusClickable = ShouldFooterStatusClickTogglePause(
-                mode == EngineMode::Active, mode == EngineMode::Paused) || (mode == EngineMode::SafetyLocked);
-            if (hoverStatusPill && statusClickable)
-            {
-                const D2D1_ROUNDED_RECT spr = D2D1::RoundedRect(lo.footerStatusPill.ToD2D(), 7.0f, 7.0f);
-                if (auto b = mk(RgbF(36, 36, 44))) d2dCtx->FillRoundedRectangle(spr, b.Get());
-                if (auto b = mk(RgbF(58, 58, 68))) d2dCtx->DrawRoundedRectangle(spr, b.Get(), 1.0f);
-            }
+                mode == EngineMode::Active, mode == EngineMode::Paused);
+            const bool statusHighlighted = hoverStatusPill && statusClickable;
 
             if (auto b = mk(dotCol))
             {
                 d2dCtx->FillEllipse(D2D1::Ellipse(
-                    D2D1::Point2F(22.0f, (lo.footerStatusPill.t + lo.footerStatusPill.b) * 0.5f), 4.0f, 4.0f), b.Get());
-            }
-            if (fmtBody)
-            {
-                if (auto b = mk(RgbF(214, 214, 224)))
-                    d2dCtx->DrawTextW(stText, static_cast<UINT32>(wcslen(stText)), fmtBody.Get(),
-                        D2D1::RectF(34.0f, lo.footerStatusPill.t, lo.footerStatusPill.r - 6.0f, lo.footerStatusPill.b), b.Get());
+                    D2D1::Point2F(22.0f, footerMidY), 3.75f, 3.75f), b.Get());
             }
 
             (void)eff;
-            if (fmtCaption)
+            if (IDWriteTextFormat* fFmt = fmtFooter ? fmtFooter.Get() : fmtCaption.Get())
             {
-                const wchar_t* ver = L"v" WINRINGS_PRODUCT_VERSION_SHORT_W;
-                if (auto b = mk(RgbF(132, 132, 144)))
-                    d2dCtx->DrawTextW(ver, static_cast<UINT32>(wcslen(ver)), fmtCaption.Get(),
-                        D2D1::RectF(kWinW - 76.0f, kFooterTop + 12.0f, kWinW - 18.0f, kWinH - 12.0f), b.Get());
+                if (auto b = mk(statusHighlighted ? footerHover : footerMuted))
+                {
+                    d2dCtx->DrawTextW(stText, static_cast<UINT32>(wcslen(stText)), fFmt,
+                        D2D1::RectF(33.0f, kFooterTop, lo.footerStatusPill.r + 4.0f, kWinH), b.Get());
+                }
+
+                const std::wstring verStr = std::wstring(L"v") + WINRINGS_PRODUCT_VERSION_SHORT_W;
+                const std::wstring sepStr = L" \u2022 ";
+                const std::wstring updStr = FormatUpdateFooterLabel(
+                    updateState, updateLatestTag, updateDownloadPct, updateErrorText);
+
+                const float rightEdge = kWinW - 18.0f;
+                const float verL = rightEdge - footerCacheVerW;
+                const float sepL = verL - footerCacheSepW;
+                const float updL = lo.footerUpdateBtn.l + 2.0f;
+                const float updR = sepL;
+
+                D2D1_COLOR_F updCol = hoverUpdateBtn ? footerHover : footerMuted;
+                if (updateState == UpdateUiState::UpToDate)
+                    updCol = hoverUpdateBtn ? RgbF(126, 238, 178) : RgbF(74, 196, 132);
+                else if (updateState == UpdateUiState::UpdateAvailable)
+                    updCol = hoverUpdateBtn ? footerHover : LerpColorF(accentCol, RgbF(220, 234, 255), 0.35f);
+                else if (updateState == UpdateUiState::Downloading || updateState == UpdateUiState::Installing)
+                    updCol = LerpColorF(accentCol, RgbF(220, 234, 255), 0.30f);
+                else if (updateState == UpdateUiState::Error)
+                    updCol = hoverUpdateBtn ? RgbF(253, 218, 114) : RgbF(234, 178, 60);
+                else if (updateState == UpdateUiState::Checking)
+                    updCol = footerMuted;
+
+                if (auto b = mk(updCol))
+                {
+                    d2dCtx->DrawTextW(updStr.c_str(), static_cast<UINT32>(updStr.size()), fFmt,
+                        D2D1::RectF(updL, kFooterTop, updR + 4.0f, kWinH), b.Get());
+                }
+                if (auto b = mk(RgbF(96, 96, 108)))
+                {
+                    d2dCtx->DrawTextW(sepStr.c_str(), static_cast<UINT32>(sepStr.size()), fFmt,
+                        D2D1::RectF(sepL, kFooterTop, verL + 2.0f, kWinH), b.Get());
+                }
+                if (auto b = mk(footerMuted))
+                {
+                    d2dCtx->DrawTextW(verStr.c_str(), static_cast<UINT32>(verStr.size()), fFmt,
+                        D2D1::RectF(verL, kFooterTop, rightEdge + 6.0f, kWinH), b.Get());
+                }
             }
         }
 
         void RenderGeneralTab(const WindowLayout& lo, D2D1_COLOR_F accentCol)
         {
-            auto mk = [&](D2D1_COLOR_F c) {
-                ComPtr<ID2D1SolidColorBrush> br;
-                d2dCtx->CreateSolidColorBrush(c, br.GetAddressOf());
-                return br;
-            };
+            auto mk = [&](D2D1_COLOR_F c) { return Brush(c); };
 
-            // 1. LEFT COLUMN — SHORTCUTS (x = 178..466, y = 16..244)
+            // 1. LEFT COLUMN — Shortcuts (x = 178..466, y = 14..244)
             if (fmtCaption)
             {
-                if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"SHORTCUTS", 9, fmtCaption.Get(), D2D1::RectF(182.0f, 16.0f, 390.0f, 34.0f), b.Get());
+                if (auto b = mk(RgbF(184, 186, 198)))
+                    d2dCtx->DrawTextW(L"Shortcuts", 9, fmtCaption.Get(), D2D1::RectF(180.0f, 14.0f, 404.0f, 36.0f), b.Get());
             }
 
             {
@@ -2318,11 +2973,11 @@ namespace winrings::host
                 d2dCtx->PopAxisAlignedClip();
             }
 
-            // 2. LEFT COLUMN — ACTIVE BEHAVIOR (Hold | Toggle switch -> gestureTapOpenClose, y = 256..322)
+            // 2. LEFT COLUMN — Active behavior (Hold | Toggle switch -> gestureTapOpenClose, y = 252..322)
             if (fmtCaption)
             {
-                if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"ACTIVE BEHAVIOR", 15, fmtCaption.Get(), D2D1::RectF(182.0f, 256.0f, 400.0f, 272.0f), b.Get());
+                if (auto b = mk(RgbF(184, 186, 198)))
+                    d2dCtx->DrawTextW(L"Active behavior", 15, fmtCaption.Get(), D2D1::RectF(180.0f, 252.0f, 400.0f, 274.0f), b.Get());
             }
 
             {
@@ -2348,11 +3003,11 @@ namespace winrings::host
                 }
             }
 
-            // 3. LEFT COLUMN — OPTIONS (all 4 independent toggles, y = 334..506)
+            // 3. LEFT COLUMN — Options (all 4 independent toggles, y = 330..506)
             if (fmtCaption)
             {
-                if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"OPTIONS", 7, fmtCaption.Get(), D2D1::RectF(182.0f, 334.0f, 400.0f, 350.0f), b.Get());
+                if (auto b = mk(RgbF(184, 186, 198)))
+                    d2dCtx->DrawTextW(L"Options", 7, fmtCaption.Get(), D2D1::RectF(180.0f, 330.0f, 400.0f, 352.0f), b.Get());
             }
 
             const D2D1_ROUNDED_RECT optCard = D2D1::RoundedRect(D2D1::RectF(178.0f, 354.0f, 466.0f, 506.0f), 10.0f, 10.0f);
@@ -2360,10 +3015,10 @@ namespace winrings::host
             if (auto b = mk(RgbF(45, 45, 54))) d2dCtx->DrawRoundedRectangle(optCard, b.Get(), 1.0f);
 
             const wchar_t* optLabels[4] = {
-                L"Hold, Point & Release to Switch",
-                L"Double-Tap for Last 2 Apps",
-                L"Glide Pointer to Window",
-                L"Click Top App to Hide"
+                L"Hold, point & release to switch",
+                L"Double-tap for last 2 apps",
+                L"Glide pointer to window",
+                L"Click top app to hide"
             };
             const bool optVals[4] = {
                 config.gestureHoldReleaseSwitch,
@@ -2406,9 +3061,9 @@ namespace winrings::host
 
                 if (fmtCaption)
                 {
-                    if (auto b = mk(RgbF(146, 146, 158)))
-                        d2dCtx->DrawTextW(L"PIP WINDOW PREVIEW", 18, fmtCaption.Get(),
-                            D2D1::RectF(494.0f, 24.0f, 654.0f, 42.0f), b.Get());
+                    if (auto b = mk(RgbF(184, 186, 198)))
+                        d2dCtx->DrawTextW(L"PIP window preview", 18, fmtCaption.Get(),
+                            D2D1::RectF(494.0f, 22.0f, 658.0f, 42.0f), b.Get());
                 }
 
                 // Live 1:1 dimension badge (e.g. "100% · 192×128" or "Hover 125% · 240×160")
@@ -2602,7 +3257,7 @@ namespace winrings::host
                 if (fmtBody)
                 {
                     if (auto b = mk(RgbF(236, 236, 242)))
-                        d2dCtx->DrawTextW(L"Preview Size", 12, fmtBody.Get(), D2D1::RectF(508.0f, 344.0f, 650.0f, 368.0f), b.Get());
+                        d2dCtx->DrawTextW(L"Preview size", 12, fmtBody.Get(), D2D1::RectF(508.0f, 344.0f, 650.0f, 368.0f), b.Get());
                 }
 
                 // Quick preset chips: 80%, 100%, 125%
@@ -2655,21 +3310,22 @@ namespace winrings::host
                 if (auto b = mk(RgbF(44, 45, 55)))
                     d2dCtx->DrawLine(D2D1::Point2F(508.0f, 408.5f), D2D1::Point2F(798.0f, 408.5f), b.Get(), 1.0f);
 
-                // Expand on Hover toggle row + hover-zoom scaling slider
+                // Expand on hover toggle row + hover-zoom scaling slider
                 const bool hzOn = config.pipHoverZoomEnabled;
                 const float hzAlpha = hzOn ? 1.0f : 0.42f;
                 if (fmtBody)
                 {
                     if (auto b = mk(RgbF(236, 236, 242)))
-                        d2dCtx->DrawTextW(L"Expand on Hover", 15, fmtBody.Get(), D2D1::RectF(508.0f, 418.0f, 680.0f, 442.0f), b.Get());
+                        d2dCtx->DrawTextW(L"Expand on hover", 15, fmtBody.Get(), D2D1::RectF(508.0f, 418.0f, 680.0f, 442.0f), b.Get());
                 }
                 wchar_t hzPctTxt[16]{};
                 swprintf_s(hzPctTxt, L"%d%%", hoverPct);
-                if (fmtCaption)
+                if (IDWriteTextFormat* pFmt = fmtFooter ? fmtFooter.Get() : fmtCaption.Get())
                 {
+                    const float pw = MeasureTextWidthDip(pFmt, hzPctTxt);
                     if (auto b = mk(RgbF(168, 172, 188, hzAlpha)))
-                        d2dCtx->DrawTextW(hzPctTxt, static_cast<UINT32>(wcslen(hzPctTxt)), fmtCaption.Get(),
-                            D2D1::RectF(704.0f, 418.0f, 750.0f, 442.0f), b.Get());
+                        d2dCtx->DrawTextW(hzPctTxt, static_cast<UINT32>(wcslen(hzPctTxt)), pFmt,
+                            D2D1::RectF(754.0f - pw, 418.0f, 758.0f, 442.0f), b.Get());
                 }
                 DrawTogglePill(762.0f, 420.0f, hzOn, accentCol);
 
@@ -2706,7 +3362,7 @@ namespace winrings::host
             }
 
             // 5. Floating conflict/usage tooltip when hovering a trigger's '!' badge
-            if (hoverTriggerWarn >= 0 && hoverTriggerWarn < static_cast<int>(tCount) && fmtCaption)
+            if (hoverTriggerWarn >= 0 && hoverTriggerWarn < static_cast<int>(tCount) && fmtFooter)
             {
                 const TriggerConflictInfo ci = AnalyzeTriggerConflict(config.triggers[static_cast<size_t>(hoverTriggerWarn)]);
                 if (!ci.summary.empty())
@@ -2719,39 +3375,33 @@ namespace winrings::host
                     if (auto b = mk(ci.hasWarning ? RgbF(214, 158, 62, 0.85f) : RgbF(84, 88, 104)))
                         d2dCtx->DrawRoundedRectangle(tipRr, b.Get(), 1.0f);
                     if (auto b = mk(ci.hasWarning ? RgbF(236, 186, 94) : RgbF(204, 208, 222)))
-                        d2dCtx->DrawTextW(ci.summary.c_str(), static_cast<UINT32>(ci.summary.size()), fmtCaption.Get(),
-                            D2D1::RectF(tipRc.left + 8.0f, tipRc.top + 3.0f, tipRc.right - 8.0f, tipRc.bottom - 2.0f), b.Get());
+                        d2dCtx->DrawTextW(ci.summary.c_str(), static_cast<UINT32>(ci.summary.size()), fmtFooter.Get(),
+                            D2D1::RectF(tipRc.left + 8.0f, tipRc.top, tipRc.right - 8.0f, tipRc.bottom), b.Get());
                 }
             }
         }
 
         void DrawStageBackdrop(const RingProfileConfig& prof)
         {
-            auto mk = [&](D2D1_COLOR_F c) {
-                ComPtr<ID2D1SolidColorBrush> br;
-                d2dCtx->CreateSolidColorBrush(c, br.GetAddressOf());
-                return br;
-            };
+            auto mk = [&](D2D1_COLOR_F c) { return Brush(c); };
             const D2D1_ROUNDED_RECT sr = D2D1::RoundedRect(D2D1::RectF(kStageL, kStageT, kStageR, kStageB), 12.0f, 12.0f);
             if (auto b = mk(RgbF(19, 19, 23))) d2dCtx->FillRoundedRectangle(sr, b.Get());
             if (auto b = mk(RgbF(46, 46, 54))) d2dCtx->DrawRoundedRectangle(sr, b.Get(), 1.0f);
 
-            const std::wstring cap = L"LIVE RING  \u00B7  " + prof.name;
+            const std::wstring cap = L"Live ring \u00B7 " + prof.name;
             if (fmtCaption)
             {
-                if (auto b = mk(RgbF(124, 124, 136)))
+                if (auto b = mk(RgbF(184, 186, 198)))
                     d2dCtx->DrawTextW(cap.c_str(), static_cast<UINT32>(cap.size()), fmtCaption.Get(),
-                        D2D1::RectF(kStageL + 14.0f, kStageT + 10.0f, kStageR - 14.0f, kStageT + 28.0f), b.Get());
+                        D2D1::RectF(494.0f, 22.0f, 812.0f, 42.0f), b.Get());
             }
 
             const EngineMode mode = CurrentEngineMode();
-            if (mode == EngineMode::Paused || mode == EngineMode::Stopped || mode == EngineMode::SafetyLocked)
+            if (mode == EngineMode::Paused || mode == EngineMode::Stopped || mode == EngineMode::Starting)
             {
                 const wchar_t* msg = (mode == EngineMode::Paused)
                     ? L"Ring is paused. Click Paused in the bottom-left corner to resume."
-                    : (mode == EngineMode::SafetyLocked
-                        ? L"Ring hook is safety locked. Reset in status bar below."
-                        : L"Connecting to Ring engine...");
+                    : L"Starting Ring engine...";
                 if (fmtSmallCenter)
                 {
                     if (auto b = mk(RgbF(136, 136, 148)))
@@ -2763,11 +3413,7 @@ namespace winrings::host
 
         void DrawInlineInput(const HitRect& rect, const std::wstring& val, const wchar_t* placeholder, bool focused)
         {
-            auto mk = [&](D2D1_COLOR_F c) {
-                ComPtr<ID2D1SolidColorBrush> br;
-                d2dCtx->CreateSolidColorBrush(c, br.GetAddressOf());
-                return br;
-            };
+            auto mk = [&](D2D1_COLOR_F c) { return Brush(c); };
             const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect.ToD2D(), 6.0f, 6.0f);
             if (auto b = mk(RgbF(22, 22, 27))) d2dCtx->FillRoundedRectangle(rr, b.Get());
             if (auto b = mk(focused ? RgbF(132, 132, 146) : RgbF(56, 56, 66)))
@@ -2790,19 +3436,15 @@ namespace winrings::host
 
         void RenderInlineForm(const WindowLayout& lo, D2D1_COLOR_F accentCol)
         {
-            auto mk = [&](D2D1_COLOR_F c) {
-                ComPtr<ID2D1SolidColorBrush> br;
-                d2dCtx->CreateSolidColorBrush(c, br.GetAddressOf());
-                return br;
-            };
+            auto mk = [&](D2D1_COLOR_F c) { return Brush(c); };
 
             if (inlineForm == ProfileInlineForm::NewProfile || inlineForm == ProfileInlineForm::RenameProfile)
             {
                 const bool isRename = (inlineForm == ProfileInlineForm::RenameProfile);
                 if (fmtCaption)
                 {
-                    const wchar_t* hdr = isRename ? L"RENAME PROFILE" : L"NEW PROFILE NAME";
-                    if (auto b = mk(RgbF(168, 168, 182)))
+                    const wchar_t* hdr = isRename ? L"Rename profile" : L"New profile name";
+                    if (auto b = mk(RgbF(184, 186, 198)))
                         d2dCtx->DrawTextW(hdr, static_cast<UINT32>(wcslen(hdr)), fmtCaption.Get(),
                             D2D1::RectF(190.0f, 118.0f, 454.0f, 138.0f), b.Get());
                 }
@@ -2822,10 +3464,10 @@ namespace winrings::host
             {
                 if (fmtCaption)
                 {
-                    if (auto b = mk(RgbF(168, 168, 182)))
+                    if (auto b = mk(RgbF(184, 186, 198)))
                     {
-                        d2dCtx->DrawTextW(L"URL, PATH, OR COMMAND", 21, fmtCaption.Get(), D2D1::RectF(190.0f, 118.0f, 454.0f, 138.0f), b.Get());
-                        d2dCtx->DrawTextW(L"DISPLAY LABEL (OPTIONAL)", 24, fmtCaption.Get(), D2D1::RectF(190.0f, 180.0f, 454.0f, 196.0f), b.Get());
+                        d2dCtx->DrawTextW(L"URL, path, or command", 21, fmtCaption.Get(), D2D1::RectF(190.0f, 118.0f, 454.0f, 138.0f), b.Get());
+                        d2dCtx->DrawTextW(L"Display label (optional)", 24, fmtCaption.Get(), D2D1::RectF(190.0f, 178.0f, 454.0f, 196.0f), b.Get());
                     }
                 }
                 DrawInlineInput(lo.inlineField1Rect, inlineField1, L"https://..., cmd.exe, or C:\\...", inlineFocusField == 0);
@@ -2833,7 +3475,7 @@ namespace winrings::host
                 if (fmtBody)
                 {
                     if (auto b = mk(RgbF(228, 228, 238)))
-                        d2dCtx->DrawTextW(L"Run as Administrator", 20, fmtBody.Get(),
+                        d2dCtx->DrawTextW(L"Run as administrator", 20, fmtBody.Get(),
                             D2D1::RectF(lo.inlineAdminRow.l, lo.inlineAdminRow.t, lo.inlineAdminRow.r - 48.0f, lo.inlineAdminRow.b), b.Get());
                 }
                 DrawTogglePill(lo.inlineAdminRow.r - 38.0f, (lo.inlineAdminRow.t + lo.inlineAdminRow.b) * 0.5f - 10.0f, inlineAdmin, accentCol);
@@ -2842,10 +3484,10 @@ namespace winrings::host
             {
                 if (fmtCaption)
                 {
-                    if (auto b = mk(RgbF(168, 168, 182)))
+                    if (auto b = mk(RgbF(184, 186, 198)))
                     {
-                        d2dCtx->DrawTextW(L"DISPLAY NAME", 12, fmtCaption.Get(), D2D1::RectF(190.0f, 114.0f, 454.0f, 130.0f), b.Get());
-                        d2dCtx->DrawTextW(L"CUSTOM ICON", 11, fmtCaption.Get(), D2D1::RectF(190.0f, 166.0f, 454.0f, 182.0f), b.Get());
+                        d2dCtx->DrawTextW(L"Display name", 12, fmtCaption.Get(), D2D1::RectF(190.0f, 112.0f, 454.0f, 130.0f), b.Get());
+                        d2dCtx->DrawTextW(L"Custom icon", 11, fmtCaption.Get(), D2D1::RectF(190.0f, 164.0f, 454.0f, 182.0f), b.Get());
                     }
                 }
                 DrawInlineInput(lo.editNameRect, inlineField1, L"Pin display label...", true);
@@ -2886,7 +3528,7 @@ namespace winrings::host
                     if (fmtBody)
                     {
                         if (auto b = mk(RgbF(230, 230, 240)))
-                            d2dCtx->DrawTextW(L"Hide from Ring (Search Only)", 28, fmtBody.Get(),
+                            d2dCtx->DrawTextW(L"Hide from ring (search only)", 28, fmtBody.Get(),
                                 D2D1::RectF(lo.editHideRow.l, lo.editHideRow.t, lo.editHideRow.r - 44.0f, lo.editHideRow.b), b.Get());
                     }
                     DrawTogglePill(lo.editHideRow.r - 36.0f, (lo.editHideRow.t + lo.editHideRow.b) * 0.5f - 10.0f, editHiddenFromRing, accentCol);
@@ -2897,7 +3539,7 @@ namespace winrings::host
                     if (fmtBody)
                     {
                         if (auto b = mk(RgbF(230, 230, 240)))
-                            d2dCtx->DrawTextW(L"Run as Administrator", 20, fmtBody.Get(),
+                            d2dCtx->DrawTextW(L"Run as administrator", 20, fmtBody.Get(),
                                 D2D1::RectF(lo.editAdminRow.l, lo.editAdminRow.t, lo.editAdminRow.r - 44.0f, lo.editAdminRow.b), b.Get());
                     }
                     DrawTogglePill(lo.editAdminRow.r - 36.0f, (lo.editAdminRow.t + lo.editAdminRow.b) * 0.5f - 10.0f, inlineAdmin, accentCol);
@@ -2938,11 +3580,7 @@ namespace winrings::host
 
         void RenderProfilesTab(const WindowLayout& lo, D2D1_COLOR_F accentCol)
         {
-            auto mk = [&](D2D1_COLOR_F c) {
-                ComPtr<ID2D1SolidColorBrush> br;
-                d2dCtx->CreateSolidColorBrush(c, br.GetAddressOf());
-                return br;
-            };
+            auto mk = [&](D2D1_COLOR_F c) { return Brush(c); };
 
             const RingProfileConfig& prof = config.ResolveProfile(selectedProfileId);
             DrawStageBackdrop(prof);
@@ -2950,12 +3588,12 @@ namespace winrings::host
             const bool isDefault = (_wcsicmp(prof.id.c_str(), L"default") == 0);
             const bool isSMenu = (_wcsicmp(prof.id.c_str(), L"SMenu") == 0);
 
-            if (fmtBold)
+            if (fmtCaption)
             {
-                const float nameR = isDefault ? (lo.openConfigBtn.l - 8.0f) : (lo.openConfigBtn.l - 8.0f);
-                if (auto b = mk(RgbF(242, 242, 248)))
-                    d2dCtx->DrawTextW(prof.name.c_str(), static_cast<UINT32>(prof.name.size()), fmtBold.Get(),
-                        D2D1::RectF(180.0f, 16.0f, nameR, 40.0f), b.Get());
+                const float nameR = lo.openConfigBtn.l - 8.0f;
+                if (auto b = mk(RgbF(184, 186, 198)))
+                    d2dCtx->DrawTextW(prof.name.c_str(), static_cast<UINT32>(prof.name.size()), fmtCaption.Get(),
+                        D2D1::RectF(180.0f, 14.0f, nameR, 36.0f), b.Get());
             }
 
             auto drawBtn = [&](const HitRect& r, const wchar_t* text, bool hovered = false) {
@@ -2993,7 +3631,7 @@ namespace winrings::host
                 if (fmtBody)
                 {
                     if (auto b = mk(RgbF(232, 232, 240)))
-                        d2dCtx->DrawTextW(L"Include Running Apps", 20, fmtBody.Get(),
+                        d2dCtx->DrawTextW(L"Include running apps", 20, fmtBody.Get(),
                             D2D1::RectF(lo.profileRunningRow.l + 12.0f, lo.profileRunningRow.t, lo.profileRunningRow.r - 50.0f, lo.profileRunningRow.b), b.Get());
                 }
                 DrawTogglePill(lo.profileRunningRow.r - 46.0f, (lo.profileRunningRow.t + lo.profileRunningRow.b) * 0.5f - 10.0f,
@@ -3014,15 +3652,15 @@ namespace winrings::host
             {
                 if (fmtCaption)
                 {
-                    const std::wstring hdr = L"PINNED ITEMS (" + std::to_wstring(prof.pinnedSlots.size()) + L")";
-                    if (auto b = mk(RgbF(146, 146, 158)))
+                    const std::wstring hdr = L"Pinned items (" + std::to_wstring(prof.pinnedSlots.size()) + L")";
+                    if (auto b = mk(RgbF(184, 186, 198)))
                         d2dCtx->DrawTextW(hdr.c_str(), static_cast<UINT32>(hdr.size()), fmtCaption.Get(),
-                            D2D1::RectF(190.0f, 107.0f, 454.0f, 125.0f), b.Get());
+                            D2D1::RectF(188.0f, 106.0f, 456.0f, 126.0f), b.Get());
                 }
 
-                drawBtn(lo.addAppBtn, L"+ App / File");
+                drawBtn(lo.addAppBtn, L"+ App / file");
                 drawBtn(lo.addFolderBtn, L"+ Folder");
-                drawBtn(lo.addLinkBtn, L"+ Link / Cmd");
+                drawBtn(lo.addLinkBtn, L"+ Link / cmd");
 
                 if (auto b = mk(RgbF(42, 42, 50)))
                     d2dCtx->DrawLine(D2D1::Point2F(188.0f, 166.0f), D2D1::Point2F(456.0f, 166.0f), b.Get(), 1.0f);
@@ -3107,24 +3745,20 @@ namespace winrings::host
 
         void RenderAppearanceTab(const WindowLayout& lo, const SwitcherConfig& eff, D2D1_COLOR_F accentCol)
         {
-            auto mk = [&](D2D1_COLOR_F c) {
-                ComPtr<ID2D1SolidColorBrush> br;
-                d2dCtx->CreateSolidColorBrush(c, br.GetAddressOf());
-                return br;
-            };
+            auto mk = [&](D2D1_COLOR_F c) { return Brush(c); };
 
             DrawStageBackdrop(config.ResolveProfile(selectedProfileId));
 
             if (fmtCaption)
             {
-                if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"SURFACE TEXTURE", 15, fmtCaption.Get(), D2D1::RectF(180.0f, 16.0f, 400.0f, 32.0f), b.Get());
+                if (auto b = mk(RgbF(184, 186, 198)))
+                    d2dCtx->DrawTextW(L"Surface texture", 15, fmtCaption.Get(), D2D1::RectF(180.0f, 14.0f, 400.0f, 36.0f), b.Get());
             }
 
             struct TexOpt { const wchar_t* title; const wchar_t* sub; SurfaceTexture tex; };
             const TexOpt texOpts[2] = {
-                { L"Taskbar Glass", L"Host Blur", SurfaceTexture::TaskbarGlass },
-                { L"Matte Tint", L"Zero Blur", SurfaceTexture::PureMatte },
+                { L"Taskbar glass", L"Host blur", SurfaceTexture::TaskbarGlass },
+                { L"Matte tint", L"Zero blur", SurfaceTexture::PureMatte },
             };
             for (int i = 0; i < 2; ++i)
             {
@@ -3137,26 +3771,26 @@ namespace winrings::host
                 {
                     if (auto b = mk(active ? RgbF(248, 248, 252) : RgbF(214, 214, 222)))
                         d2dCtx->DrawTextW(texOpts[i].title, static_cast<UINT32>(wcslen(texOpts[i].title)), fmtCenter.Get(),
-                            D2D1::RectF(cr.l + 4.0f, cr.t + 6.0f, cr.r - 4.0f, cr.t + 26.0f), b.Get());
+                            D2D1::RectF(cr.l + 4.0f, cr.t + 6.0f, cr.r - 4.0f, cr.t + 25.0f), b.Get());
                 }
                 if (fmtSmallCenter)
                 {
                     if (auto b = mk(RgbF(146, 146, 158)))
                         d2dCtx->DrawTextW(texOpts[i].sub, static_cast<UINT32>(wcslen(texOpts[i].sub)), fmtSmallCenter.Get(),
-                            D2D1::RectF(cr.l + 4.0f, cr.t + 28.0f, cr.r - 4.0f, cr.b - 6.0f), b.Get());
+                            D2D1::RectF(cr.l + 4.0f, cr.t + 26.0f, cr.r - 4.0f, cr.b - 5.0f), b.Get());
                 }
             }
 
             if (fmtCaption)
             {
-                if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"SURFACE COLOR", 13, fmtCaption.Get(), D2D1::RectF(180.0f, 98.0f, 400.0f, 114.0f), b.Get());
+                if (auto b = mk(RgbF(184, 186, 198)))
+                    d2dCtx->DrawTextW(L"Surface color", 13, fmtCaption.Get(), D2D1::RectF(180.0f, 96.0f, 400.0f, 116.0f), b.Get());
             }
 
             const bool isDarkMode = !config.useCustomSurfaceColor && !config.autoLightDark && config.lightDarkMode < 50;
             const bool isLightMode = !config.useCustomSurfaceColor && !config.autoLightDark && config.lightDarkMode >= 50;
             const bool isAutoMode = !config.useCustomSurfaceColor && config.autoLightDark;
-            const wchar_t* modeNames[3] = { L"Dark", L"Light", L"Auto System" };
+            const wchar_t* modeNames[3] = { L"Dark", L"Light", L"Auto system" };
             const bool modeActive[3] = { isDarkMode, isLightMode, isAutoMode };
             for (int i = 0; i < 3; ++i)
             {
@@ -3215,8 +3849,8 @@ namespace winrings::host
 
             if (fmtCaption)
             {
-                if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"GLOW & HIGHLIGHT", 16, fmtCaption.Get(), D2D1::RectF(180.0f, 190.0f, 400.0f, 206.0f), b.Get());
+                if (auto b = mk(RgbF(184, 186, 198)))
+                    d2dCtx->DrawTextW(L"Glow & highlight", 16, fmtCaption.Get(), D2D1::RectF(180.0f, 186.0f, 400.0f, 206.0f), b.Get());
             }
 
             {
@@ -3268,8 +3902,8 @@ namespace winrings::host
 
             if (fmtCaption)
             {
-                if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"TUNING", 6, fmtCaption.Get(), D2D1::RectF(180.0f, 252.0f, 400.0f, 268.0f), b.Get());
+                if (auto b = mk(RgbF(184, 186, 198)))
+                    d2dCtx->DrawTextW(L"Tuning", 6, fmtCaption.Get(), D2D1::RectF(180.0f, 248.0f, 400.0f, 268.0f), b.Get());
             }
 
             const D2D1_ROUNDED_RECT tuneCard = D2D1::RoundedRect(D2D1::RectF(178.0f, 272.0f, 466.0f, 506.0f), 10.0f, 10.0f);
@@ -3280,9 +3914,9 @@ namespace winrings::host
             const bool brightDisabled = (config.autoLightDark && !config.useCustomSurfaceColor);
             struct SliderSpec { const wchar_t* label; int val; bool disabled; };
             const SliderSpec sliders[3] = {
-                { L"Glass / Opacity", config.glassLevel, false },
+                { L"Glass / opacity", config.glassLevel, false },
                 { L"Brightness", eff.lightDarkMode, brightDisabled },
-                { L"Ring Size", sizePct, false }
+                { L"Ring size", sizePct, false }
             };
 
             for (int i = 0; i < 3; ++i)
@@ -3307,11 +3941,12 @@ namespace winrings::host
                 }
                 wchar_t pctTxt[16]{};
                 swprintf_s(pctTxt, L"%d%%", sliders[i].val);
-                if (fmtCaption)
+                if (IDWriteTextFormat* pFmt = fmtFooter ? fmtFooter.Get() : fmtCaption.Get())
                 {
+                    const float pw = MeasureTextWidthDip(pFmt, pctTxt);
                     if (auto b = mk(RgbF(168, 168, 180, sliders[i].disabled ? 0.45f : 1.0f)))
-                        d2dCtx->DrawTextW(pctTxt, static_cast<UINT32>(wcslen(pctTxt)), fmtCaption.Get(),
-                            D2D1::RectF(tr.r - 44.0f, topY, tr.r, topY + 18.0f), b.Get());
+                        d2dCtx->DrawTextW(pctTxt, static_cast<UINT32>(wcslen(pctTxt)), pFmt,
+                            D2D1::RectF(tr.r - pw, topY, tr.r + 4.0f, topY + 18.0f), b.Get());
                 }
 
                 if (auto b = mk(RgbF(60, 60, 68, sliders[i].disabled ? 0.45f : 1.0f)))
@@ -3327,14 +3962,13 @@ namespace winrings::host
 
         void Render()
         {
-            if (!d2dCtx || !targetBmp || !swapChain || !uiHwnd)
+            if (!d2dCtx || !uiHwnd)
                 return;
 
             const SwitcherConfig eff = ResolveEffectiveConfigForSystem(config);
             const D2D1_COLOR_F accentCol = HexToD2D(eff.accentColor);
             const WindowLayout lo = ComputeLayout();
 
-            d2dCtx->SetTarget(targetBmp.Get());
             d2dCtx->BeginDraw();
             d2dCtx->SetTransform(D2D1::Matrix3x2F::Scale(dpiScale, dpiScale));
             d2dCtx->Clear(RgbF(24, 24, 27));
@@ -3349,13 +3983,11 @@ namespace winrings::host
                 RenderProfilesTab(lo, accentCol);
 
             const HRESULT hr = d2dCtx->EndDraw();
-            d2dCtx->SetTarget(nullptr);
             if (hr == D2DERR_RECREATE_TARGET)
             {
                 InitGraphics(swapW, swapH);
                 return;
             }
-            swapChain->Present(1, 0);
         }
 
         void ApplySliderAtX(int sliderIdx, float xDip)
@@ -3791,7 +4423,7 @@ namespace winrings::host
                         activeTab = 2;
                         pinsScrollDip = 0.0f;
                         SyncLiveRingPreview();
-                        Invalidate();
+                        InvalidateNow();
                         return;
                     }
                 }
@@ -3808,31 +4440,38 @@ namespace winrings::host
                         CloseInlineForm();
                         activeTab = i;
                         SyncLiveRingPreview();
-                        Invalidate();
+                        InvalidateNow();
                     }
                     return;
                 }
             }
 
-            // Footer clickable status pill (Active <-> Paused, or SafetyLocked -> Reset)
+            // Footer clickable status text (Active <-> Paused)
             const EngineMode mode = CurrentEngineMode();
             if (lo.footerStatusPill.Contains(xDip, yDip))
             {
-                if (mode == EngineMode::SafetyLocked)
-                {
-                    if (bridge.resetSafetyAndStart)
-                        bridge.resetSafetyAndStart();
-                    NotifyStatus();
-                    return;
-                }
                 if (ShouldFooterStatusClickTogglePause(mode == EngineMode::Active, mode == EngineMode::Paused))
                 {
                     if (bridge.setPaused)
                         bridge.setPaused(mode == EngineMode::Active);
-                    SyncLiveRingPreview();
-                    Invalidate();
+                    else
+                    {
+                        SyncLiveRingPreview();
+                        InvalidateNow();
+                    }
                     return;
                 }
+            }
+
+            // Footer clickable update action ("Check for updates" / "Up to date" / "Update to vX.Y")
+            if (lo.footerUpdateBtn.Contains(xDip, yDip) && IsUpdateFooterActionClickable(updateState))
+            {
+                CancelCapture();
+                if (updateState == UpdateUiState::UpdateAvailable)
+                    StartUpdateDownloadAndInstall();
+                else
+                    StartUpdateCheck();
+                return;
             }
 
             if (activeTab == 0)
@@ -4343,6 +4982,79 @@ namespace winrings::host
                 return 0;
             }
 
+            case WM_SETCURSOR:
+                if (LOWORD(lp) == HTCLIENT)
+                {
+                    const EngineMode mode = CurrentEngineMode();
+                    const bool statusHot = hoverStatusPill &&
+                        ShouldFooterStatusClickTogglePause(mode == EngineMode::Active, mode == EngineMode::Paused);
+                    const bool updateHot = hoverUpdateBtn && IsUpdateFooterActionClickable(updateState);
+                    if (statusHot || updateHot)
+                    {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+                break;
+
+            case kMsgUpdateCheckDone:
+            {
+                std::unique_ptr<UpdateCheckResultMsg> res(reinterpret_cast<UpdateCheckResultMsg*>(lp));
+                if (static_cast<uint32_t>(wp) != updateSessionGen || !res)
+                    return 0;
+                updateCancelFlag.reset();
+                if (!res->ok)
+                {
+                    updateState = UpdateUiState::Error;
+                    updateErrorText = res->errorText.empty() ? L"Update check failed" : res->errorText;
+                }
+                else if (res->upToDate)
+                {
+                    updateState = UpdateUiState::UpToDate;
+                    updateLatestTag = res->tagName;
+                    updateDownloadUrl.clear();
+                    updateAssetSize = 0;
+                }
+                else
+                {
+                    updateState = UpdateUiState::UpdateAvailable;
+                    updateLatestTag = res->tagName;
+                    updateDownloadUrl = res->downloadUrl;
+                    updateAssetSize = res->assetSize;
+                }
+                InvalidateNow();
+                return 0;
+            }
+
+            case kMsgUpdateDownloadProgress:
+                if (static_cast<uint32_t>(wp) == updateSessionGen && updateState == UpdateUiState::Downloading)
+                {
+                    updateDownloadPct = static_cast<int>(lp);
+                    Invalidate();
+                }
+                return 0;
+
+            case kMsgUpdateDownloadDone:
+            {
+                std::unique_ptr<UpdateDownloadResultMsg> res(reinterpret_cast<UpdateDownloadResultMsg*>(lp));
+                if (static_cast<uint32_t>(wp) != updateSessionGen || !res)
+                    return 0;
+                updateCancelFlag.reset();
+                if (!res->ok || res->setupExePath.empty())
+                {
+                    updateState = UpdateUiState::Error;
+                    updateErrorText = res->errorText.empty() ? L"Download failed" : res->errorText;
+                    Invalidate();
+                }
+                else
+                {
+                    updateState = UpdateUiState::Installing;
+                    Invalidate();
+                    LaunchDownloadedUpdateInstaller(res->setupExePath);
+                }
+                return 0;
+            }
+
             case WM_MOUSEMOVE:
             {
                 if (!trackingMouseLeave)
@@ -4384,6 +5096,7 @@ namespace winrings::host
                     }
                 }
                 const bool nextHoverStatus = lo.footerStatusPill.Contains(xDip, yDip);
+                const bool nextHoverUpdate = lo.footerUpdateBtn.Contains(xDip, yDip);
                 const bool nextHoverConfigBtn = (activeTab == 2) && lo.openConfigBtn.Contains(xDip, yDip);
                 const bool nextHoverProfileResetBtn = (activeTab == 2) && lo.profileResetBtn.Contains(xDip, yDip);
                 const bool nextHoverProfileDeleteBtn = (activeTab == 2) &&
@@ -4409,6 +5122,7 @@ namespace winrings::host
                 if (nextHoverNav != hoverNav || nextHoverProfilesCard != hoverProfilesCard ||
                     nextHoverAdd != hoverSidebarAdd || nextHoverProf != hoverSidebarProf ||
                     nextHoverRename != hoverSidebarRename || nextHoverStatus != hoverStatusPill ||
+                    nextHoverUpdate != hoverUpdateBtn ||
                     nextHoverConfigBtn != hoverConfigBtn ||
                     nextHoverProfileResetBtn != hoverProfileResetBtn ||
                     nextHoverProfileDeleteBtn != hoverProfileDeleteBtn ||
@@ -4421,12 +5135,13 @@ namespace winrings::host
                     hoverSidebarProf = nextHoverProf;
                     hoverSidebarRename = nextHoverRename;
                     hoverStatusPill = nextHoverStatus;
+                    hoverUpdateBtn = nextHoverUpdate;
                     hoverConfigBtn = nextHoverConfigBtn;
                     hoverProfileResetBtn = nextHoverProfileResetBtn;
                     hoverProfileDeleteBtn = nextHoverProfileDeleteBtn;
                     hoverTriggerWarn = nextHoverTriggerWarn;
                     hoverPipPreview = nextHoverPipPreview;
-                    Invalidate();
+                    InvalidateNow();
                 }
                 return 0;
             }
@@ -4434,7 +5149,7 @@ namespace winrings::host
             case WM_MOUSELEAVE:
                 trackingMouseLeave = false;
                 if (hoverNav != -1 || hoverProfilesCard || hoverSidebarAdd || hoverSidebarProf != -1 ||
-                    hoverSidebarRename != -1 || hoverStatusPill || hoverConfigBtn ||
+                    hoverSidebarRename != -1 || hoverStatusPill || hoverUpdateBtn || hoverConfigBtn ||
                     hoverProfileResetBtn || hoverProfileDeleteBtn || hoverTriggerWarn != -1 ||
                     hoverPipPreview)
                 {
@@ -4444,12 +5159,13 @@ namespace winrings::host
                     hoverSidebarProf = -1;
                     hoverSidebarRename = -1;
                     hoverStatusPill = false;
+                    hoverUpdateBtn = false;
                     hoverConfigBtn = false;
                     hoverProfileResetBtn = false;
                     hoverProfileDeleteBtn = false;
                     hoverTriggerWarn = -1;
                     hoverPipPreview = false;
-                    Invalidate();
+                    InvalidateNow();
                 }
                 return 0;
 

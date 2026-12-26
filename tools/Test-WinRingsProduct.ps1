@@ -89,6 +89,7 @@ int wmain(int argc, wchar_t** argv)
     if (api->abiVersion != WINRINGS_ABI_VERSION) return 16;
     if (api->productVersion != WINRINGS_PRODUCT_VERSION) return 17;
     if (!api->RequestShutdown) return 18;
+    if (!api->StartStandalone) return 20;
 
     auto previewFn = reinterpret_cast<WinRingsRunPreviewFn>(GetProcAddress(mod, WINRINGS_RUN_PREVIEW_EXPORT_A));
     if (!previewFn) return 19;

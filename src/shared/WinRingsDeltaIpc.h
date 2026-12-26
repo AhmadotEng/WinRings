@@ -6,12 +6,14 @@
 #include <cstdio>
 #include <cwchar>
 #include <type_traits>
+#include <vector>
 
 #include "WinRingsConfig.h"
 
 namespace winrings
 {
     inline constexpr ULONG_PTR WINRINGS_COPYDATA_DELTA_V1 = 0x57524431u; // 'WRD1'
+    inline constexpr UINT WINRINGS_MSG_DELTA_ASYNC = WM_APP + 55;
     inline constexpr uint32_t kMaxTriggerSlots = static_cast<uint32_t>(kMaxTriggerBindings);
 
     enum class DeltaOp : uint32_t
@@ -168,6 +170,38 @@ namespace winrings
         if (!profileId.empty())
             CopyWideTruncated(pkt.previewProfileId, _countof(pkt.previewProfileId), profileId);
         return pkt;
+    }
+
+    inline bool IsCoalescableDeltaOp(DeltaOp op) noexcept
+    {
+        return op == DeltaOp::SetLook ||
+            op == DeltaOp::SetGestures ||
+            op == DeltaOp::SetTriggers ||
+            op == DeltaOp::PreviewLiveRing ||
+            op == DeltaOp::SetRingPaused;
+    }
+
+    inline void CoalesceDeltaPacket(
+        std::vector<WinRingsDeltaPacket>& batch,
+        const WinRingsDeltaPacket& next)
+    {
+        if (IsCoalescableDeltaOp(next.op))
+        {
+            // Only coalesce within the segment after the most recent disk barrier
+            // (ReloadFromDisk / FlushSaveToDisk) so load/save ordering stays exact.
+            for (size_t i = batch.size(); i > 0; --i)
+            {
+                const DeltaOp cur = batch[i - 1].op;
+                if (cur == DeltaOp::ReloadFromDisk || cur == DeltaOp::FlushSaveToDisk)
+                    break;
+                if (cur == next.op)
+                {
+                    batch[i - 1] = next;
+                    return;
+                }
+            }
+        }
+        batch.push_back(next);
     }
 
     inline bool ApplyDeltaToConfig(SwitcherConfig& cfg, const WinRingsDeltaPacket& pkt)

@@ -3,9 +3,11 @@
 #include <Windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace winrings
@@ -37,11 +39,12 @@ namespace winrings
         WindowTracker(const WindowTracker&) = delete;
         WindowTracker& operator=(const WindowTracker&) = delete;
 
-        bool Initialize(HWND eventWindow);
+        bool Initialize(HWND eventWindow, std::function<void()> onWindowsChanged = {});
         void Shutdown();
 
+        void SetLiveWindowNotifyEnabled(bool enabled) noexcept;
         void OnWinEventForeground(HWND hwnd);
-        void OnShellHookMessage(WPARAM eventCode, LPARAM lParam);
+        void OnLaunchPromoteTimerTick() noexcept;
         void RecordForegroundBeforeOpen(HWND ignoreOverlayHwnd);
 
         HWND LastActiveWindow() const noexcept { return m_lastActiveWindow; }
@@ -58,6 +61,7 @@ namespace winrings
         bool IsWindowOnTopLayer(HWND target) const noexcept;
         void ArmLaunchForegroundPromotion(DWORD durationMs = 3500) noexcept;
         void CancelPointerGlide() noexcept;
+        bool IsPointerGlideActive() const noexcept { return m_glidingAtomic.load(std::memory_order_acquire); }
         void OnUserMouseMove(POINT screenPt) noexcept;
         void OnGlideTimerTick() noexcept;
 
@@ -75,6 +79,9 @@ namespace winrings
         static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
             LONG idObject, LONG idChild, DWORD eventThread, DWORD eventTime);
 
+        void HandleWinEvent(DWORD event, HWND hwnd);
+        void SyncLiveWindowHooks() noexcept;
+        void UnhookLiveWindowHooks() noexcept;
         Microsoft::WRL::ComPtr<IWICBitmapSource> ConvertHIconToWic(HICON hIcon);
         Microsoft::WRL::ComPtr<IWICBitmapSource> GetWindowIconBitmap(
             HWND hwnd, const std::wstring& exePath, const std::wstring& aumid);
@@ -83,11 +90,17 @@ namespace winrings
         void RemoveFromMru(HWND hwnd);
 
         HWND m_eventWindow = nullptr;
+        std::function<void()> m_onWindowsChanged;
         HWINEVENTHOOK m_fgHook = nullptr;
-        bool m_shellHookRegistered = false;
+        HWINEVENTHOOK m_liveMinHook = nullptr;
+        HWINEVENTHOOK m_liveObjHook = nullptr;
+        HWINEVENTHOOK m_liveNameHook = nullptr;
+        HWINEVENTHOOK m_liveCloakHook = nullptr;
+        bool m_liveNotifyEnabled = false;
         Microsoft::WRL::ComPtr<IWICImagingFactory> m_wicFactory;
         std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<IWICBitmapSource>> m_iconCache;
         std::unordered_map<std::wstring, ULONGLONG> m_iconMissUntil;
+        std::unordered_set<HWND> m_knownTopWindows;
 
         std::vector<HWND> m_mruOrder;
         HWND m_lastActiveWindow = nullptr;
@@ -95,6 +108,7 @@ namespace winrings
         ULONGLONG m_pendingLaunchExpireTick = 0;
 
         // Non-blocking pointer glide state
+        std::atomic<bool> m_glidingAtomic{ false };
         bool m_gliding = false;
         HWND m_glideTargetHwnd = nullptr;
         POINT m_glideStart{};

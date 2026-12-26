@@ -15,7 +15,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "WinRings"
-            VALUE "FileDescription", "WinRings Explorer Shell & Top Bar Module"
+            VALUE "FileDescription", "WinRings Radial Switcher Engine"
             VALUE "FileVersion", WINRINGS_PRODUCT_VERSION_STR_A
             VALUE "InternalName", "WinRingsShell.dll"
             VALUE "OriginalFilename", "WinRingsShell.dll"

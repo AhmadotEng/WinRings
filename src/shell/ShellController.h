@@ -10,7 +10,7 @@ namespace winrings
     class ShellController
     {
     public:
-        static void BootstrapInExplorer(HMODULE shellModule);
+        static bool StartStandalone(HMODULE shellModule, HWND hostWindow);
         static int RunStandalonePreview(HMODULE shellModule);
         static bool RequestShutdownFromApi(HWND controlWindow) noexcept;
     };

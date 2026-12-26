@@ -64,7 +64,7 @@ $bat2 = @"
 @echo off
 call "$vcvars" >nul || exit /b 1
 rc /nologo /fo "$root\build\obj\shell\WinRingsShell.res" "$root\src\shell\WinRingsShell.rc" || exit /b 1
-cl $cflags /DWINRINGS_SHELL_EXPORTS /Fo"$root\build\obj\shell\\" "$root\src\shared\WinRingsConfig.cpp" "$root\src\shell\AcrylicBackdrop.cpp" "$root\src\shell\AppIndex.cpp" "$root\src\shell\WindowTracker.cpp" "$root\src\shell\SlotModel.cpp" "$root\src\shell\DwmThumbPool.cpp" "$root\src\shell\InputEngine.cpp" "$root\src\shell\DropTarget.cpp" "$root\src\shell\ContextFlyout.cpp" "$root\src\shell\RingOverlay.cpp" "$root\src\shell\ShellController.cpp" "$root\src\shell\DllMain.cpp" /link /DLL /DEF:"$root\src\shell\WinRingsShell.def" /SUBSYSTEM:WINDOWS $lflags /OUT:"$root\build\bin\WinRingsShell.dll" "$root\build\obj\shell\WinRingsShell.res" d3d11.lib d2d1.lib dwrite.lib dcomp.lib dxgi.lib dxguid.lib dwmapi.lib windowscodecs.lib winhttp.lib ole32.lib oleaut32.lib shell32.lib shlwapi.lib uxtheme.lib propsys.lib version.lib comctl32.lib user32.lib gdi32.lib advapi32.lib windowsapp.lib runtimeobject.lib || exit /b 1
+cl $cflags /DWINRINGS_SHELL_EXPORTS /Fo"$root\build\obj\shell\\" "$root\src\shared\WinRingsConfig.cpp" "$root\src\shell\AcrylicBackdrop.cpp" "$root\src\shell\AppIndex.cpp" "$root\src\shell\WindowTracker.cpp" "$root\src\shell\SlotModel.cpp" "$root\src\shell\DwmThumbPool.cpp" "$root\src\shell\InputEngine.cpp" "$root\src\shell\DropTarget.cpp" "$root\src\shell\ContextFlyout.cpp" "$root\src\shell\RingOverlay.cpp" "$root\src\shell\ShellController.cpp" "$root\src\shell\DllMain.cpp" /link /DLL /DEF:"$root\src\shell\WinRingsShell.def" /SUBSYSTEM:WINDOWS $lflags /OUT:"$root\build\bin\WinRingsShell.dll" "$root\build\obj\shell\WinRingsShell.res" d3d11.lib d2d1.lib dwrite.lib dcomp.lib dxgi.lib dxguid.lib dwmapi.lib windowscodecs.lib winhttp.lib winmm.lib ole32.lib oleaut32.lib shell32.lib shlwapi.lib uxtheme.lib propsys.lib version.lib comctl32.lib user32.lib gdi32.lib advapi32.lib windowsapp.lib runtimeobject.lib || exit /b 1
 "@
 Invoke-VcBat $bat2 'shell'
 
@@ -73,7 +73,7 @@ $bat3 = @"
 @echo off
 call "$vcvars" >nul || exit /b 1
 rc /nologo /fo "$root\build\obj\host\WinRingsHost.res" "$root\src\host\WinRingsHost.rc" || exit /b 1
-cl $cflags /Fo"$root\build\obj\host\\" "$root\src\shared\WinRingsConfig.cpp" "$root\src\host\SettingsWindow.cpp" "$root\src\host\WinRingsHost.cpp" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:"$root\src\host\WinRingsHost.manifest" $lflags /OUT:"$root\build\bin\WinRingsHost.exe" "$root\build\obj\host\WinRingsHost.res" d3d11.lib d2d1.lib dwrite.lib dxgi.lib dxguid.lib dwmapi.lib comctl32.lib comdlg32.lib uxtheme.lib user32.lib gdi32.lib shell32.lib advapi32.lib wtsapi32.lib bcrypt.lib shlwapi.lib ole32.lib windowscodecs.lib || exit /b 1
+cl $cflags /Fo"$root\build\obj\host\\" "$root\src\shared\WinRingsConfig.cpp" "$root\src\host\SettingsWindow.cpp" "$root\src\host\WinRingsHost.cpp" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:"$root\src\host\WinRingsHost.manifest" /DELAYLOAD:d2d1.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:comdlg32.dll /DELAYLOAD:winhttp.dll $lflags /OUT:"$root\build\bin\WinRingsHost.exe" "$root\build\obj\host\WinRingsHost.res" d2d1.lib dwrite.lib dwmapi.lib comctl32.lib comdlg32.lib uxtheme.lib user32.lib gdi32.lib shell32.lib advapi32.lib shlwapi.lib ole32.lib windowscodecs.lib winhttp.lib delayimp.lib || exit /b 1
 "@
 Invoke-VcBat $bat3 'host'
 

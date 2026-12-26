@@ -52,7 +52,7 @@ namespace winrings
 
         void SetConfig(const SwitcherConfig& config);
         const SwitcherConfig& Config() const noexcept { return m_config; }
-        void SetActiveProfileId(const std::wstring& profileId) { m_activeProfileId = profileId.empty() ? L"default" : profileId; }
+        void SetActiveProfileId(const std::wstring& profileId);
         const std::wstring& ActiveProfileId() const noexcept { return m_activeProfileId; }
 
         HWND Hwnd() const noexcept { return m_hwnd; }
@@ -60,8 +60,22 @@ namespace winrings
         bool IsLockedOpen() const noexcept { return m_isLockedOpen; }
         bool IsDragOrReorderActive() const noexcept { return m_dragActive || m_draggingOutFromRing || m_reorderActive || m_contextMenuOpen || m_modalDialogOpen; }
         bool IsOpenedForTrayPreview() const noexcept { return m_openedForTrayPreview; }
+
+        // Lock-light cross-thread readers for the dedicated TIME_CRITICAL input-hook thread.
+        bool IsOpenFast() const noexcept;
+        bool IsLockedOpenFast() const noexcept;
+        bool IsTrayPreviewOpenFast() const noexcept;
+        bool IsDragOrReorderActiveFast() const noexcept;
+        double DpiScaleFast() const noexcept;
+        std::wstring ActiveProfileIdFast() const;
+        bool IsPointInActiveBoundsFast(POINT screenPt) const noexcept;
+
         void SetOpenedForTrayPreview(bool trayPreview) noexcept;
+        bool CanRunLiveSlotRefresh() const noexcept;
+        void SyncLiveSlots(std::vector<RingSlot> slots);
         void RefreshSlots(std::vector<RingSlot> slots);
+        void PrewarmSlots(const std::vector<RingSlot>& slots);
+        void InvalidateSystemThemeCache() noexcept;
         double DpiScale() const noexcept { return m_dpiScale; }
         bool IsPointInActiveBounds(POINT screenPt) const noexcept;
 
@@ -132,6 +146,7 @@ namespace winrings
         RingGeometry ActiveGeometry() const noexcept;
         void UpdateDpiAndPosition(int physicalX, int physicalY);
         void UpdateOverlayHitRegion() noexcept;
+        const SwitcherConfig& ResolveEffectiveConfigCached() const noexcept;
         AcrylicMaterialParams BuildAcrylicMaterial() const noexcept;
         ThemeColors BuildThemeColors() const noexcept;
         void RebuildLayoutAfterFilter();
@@ -160,6 +175,9 @@ namespace winrings
         void ResetDragSpringState() noexcept;
         void CancelPendingPressAndReorder(bool revertVisualOrder);
         void EnsureAnimTimerRunning();
+        void StopAnimTimer() noexcept;
+        void PublishInputSnapshot() noexcept;
+        void OnFolderCacheReady();
         bool CanSlotSpringLoad(const RingSlot& slot) const noexcept;
         void TriggerSpringLoadForSlot(int slotIndex);
 
@@ -204,6 +222,13 @@ namespace winrings
         ActiveBackdropBackend m_activeBackend = ActiveBackdropBackend::None;
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_noiseBitmap;
         Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_noiseBrush;
+        Microsoft::WRL::ComPtr<ID2D1Geometry> m_cachedAnnulusGeo;
+        float m_cachedAnnulusOuterR = 0.0f;
+        float m_cachedAnnulusHoleR = 0.0f;
+        uint64_t m_lastMaskHash = 0;
+        mutable SwitcherConfig m_cachedEffCfg;
+        mutable ULONGLONG m_cachedEffCfgTick = 0;
+        mutable bool m_hasCachedEffCfg = false;
         D2D1_RECT_F m_lastCenterPillRectDip{};
         bool m_lastHasCenterPill = false;
         D2D1_RECT_F m_lastSearchPillRectDip{};
@@ -280,9 +305,39 @@ namespace winrings
         LONGLONG m_springHoverStartQpc = 0;
         bool m_springTriggered = false;
         double m_springPulseScale = 1.0;
+        struct InputStateSnapshot
+        {
+            bool isOpen = false;
+            bool isLockedOpen = false;
+            bool isTrayPreview = false;
+            bool isDragOrReorder = false;
+            bool dragActive = false;
+            bool orbitalOpen = false;
+            bool hasCenterPill = false;
+            bool hasSearchPill = false;
+            bool hasArcTrack = false;
+            double dpiScale = 1.0;
+            double outerRadius = 150.0;
+            double holeRadius = 70.0;
+            double deadzoneDip = 18.0;
+            PointD centerScreenPhysical{};
+            RectD centerPill{};
+            RectD searchPill{};
+            OrbitalMenuGeometry orbitalGeom{};
+            IconArcLayout submenuArcLayout{};
+            std::vector<RectD> submenuCardRects;
+            std::wstring activeProfileId = L"default";
+        };
+        mutable SRWLOCK m_inputSnapLock = SRWLOCK_INIT;
+        InputStateSnapshot m_inputSnap;
+
         double m_openProgress = 1.0;
         LONGLONG m_openStartQpc = 0;
+        LONGLONG m_lastAnimQpc = 0;
         LONGLONG m_qpcFreq = 1;
+        UINT m_animIntervalMs = 16;
+        HMONITOR m_lastRefreshMon = nullptr;
         bool m_animTimerRunning = false;
+        bool m_highResTimerActive = false;
     };
 } // namespace winrings

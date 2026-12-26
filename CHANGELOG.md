@@ -2,6 +2,57 @@
 
 All notable changes to **WinRings** are documented in this file.
 
+## [v5.0] - 2026-12-26 (Release 5.0 — Zero-Injection Standalone Architecture, One-Click GitHub Updater, Instant On-Demand Settings, Performance Overhaul & Unified Typography)
+
+### Major Architecture Changes
+- **Zero-Injection Standalone Engine (`src/host/WinRingsHost.cpp`, `src/shell/ShellController.h/.cpp`, `src/shell/DllMain.cpp`, `src/shared/WinRingsApi.h`):**
+  - Replaced `explorer.exe` DLL injection (`CreateRemoteThread`) with direct in-process hosting via `WinRingsApi::StartStandalone(hostWindow)` on a dedicated `THREAD_PRIORITY_ABOVE_NORMAL` UI/hook thread.
+  - 100% compatible with both stock Windows `explorer.exe` and custom replacement shells such as **WinRust** — survives shell restarts and updates cleanly with zero Explorer restart.
+  - Deleted legacy injection/safety-lock code (`src/shared/CrashGuard.h`, `WINRINGS_CMD_REATTACH`, `WINRINGS_HOST_CTRL_RESET_SAFETY`, `WINRINGS_HOST_STATUS_INJECTING`, `WINRINGS_HOST_STATUS_SAFETY_DISABLED`, and `--reset-safety`).
+  - Updated Tray menu (`Reload Config`), version strings, and `Test-WinRingsLifecycle.ps1` to verify zero injection into `explorer.exe`.
+
+### Features Added
+- **One-Click GitHub Releases Updater (`src/shared/UpdateCheckMath.h`, `src/host/SettingsWindow.cpp`, `tools/Build-WinRings.ps1`):**
+  - Clickable **`Check for updates • v5.0`** footer link (plus **`Check for Updates`** in the tray menu) that performs strictly click-only asynchronous checks against `https://api.github.com/repos/AhmadotEng/WinRings/releases/latest` — zero background polling, zero timers, zero resident updater thread, and `/DELAYLOAD:winhttp.dll`.
+  - Normalizes SemVer tags (`v5.0 == 5.0.0.0`), rejects untrusted HTTPS hosts/redirects (allows only `github.com` / `*.githubusercontent.com`), validates byte length and `MZ` PE header signature, streams **`Downloading XX%…`** progress to `%TEMP%\WinRingsUpdate\WinRingsSetup.exe`, and launches `WinRingsSetup.exe --install --silent` preserving current Startup and Desktop shortcut preferences.
+  - Cancels in-flight checks/downloads safely via an atomic generation token if Settings closes mid-request.
+- **Live Open-Ring Window Sync & Settings Ring Visibility (`src/shared/RuntimePerfMath.h`, `src/shell/WindowTracker.h/.cpp`, `src/shell/RingOverlay.h/.cpp`, `src/shell/ShellController.cpp`):**
+  - Replaced `RegisterShellHookWindow` with kernel-native `SetWinEventHook`: always-on lightweight `EVENT_SYSTEM_FOREGROUND` plus on-demand lifecycle hooks (`MINIMIZE`, `DESTROY..HIDE`, `NAMECHANGE`, `CLOAKED..UNCLOAKED`) armed strictly while the Ring is open or during the `3.5 s` post-launch foreground promotion window (`~0%` idle CPU).
+  - Debounced `90 ms` `RingOverlay::SyncLiveSlots` updates open/closed apps live without interrupting drags, reorders, Orbital Mini-Menu, or context popups (`ShouldRunLiveSlotRefresh`).
+  - `IsIgnoredShellWindowClass` filters Windows shell chrome, internal WinRings overlays, and `WinRust*` replacement shells while explicitly keeping `WinRings.SettingsWindow.v1` visible and switchable on the Ring.
+
+### Performance Improvements
+- **Dedicated `TIME_CRITICAL` Input Hook Thread + EcoQoS Opt-Out (`src/shell/ShellController.cpp`, `src/host/WinRingsHost.cpp`, `src/shell/RingOverlay.h/.cpp`):**
+  - Isolated `WH_MOUSE_LL` / `WH_KEYBOARD_LL` onto a dedicated `THREAD_PRIORITY_TIME_CRITICAL` thread reading an `SRWLOCK`-guarded `RingOverlay::InputStateSnapshot` (`Is*Fast()`), with zero D3D/D2D/DWM/COM/disk work on the hook thread.
+  - Opted out of Windows 11 `ProcessPowerThrottling` (EcoQoS / E-core background throttling) and elevated `WinRingsHost.exe` to `ABOVE_NORMAL_PRIORITY_CLASS`, eliminating hook freezes completely.
+- **Instant App Switching (`src/shell/WindowTracker.cpp`):**
+  - Removed blocking `AttachThreadInput` and synchronous `SetWindowPos(HWND_TOP)` from `ActivateWindow`, using `SetForegroundWindow` with a lightweight `0xE8` unlock tap when needed (`chrome`: `43.76 ms → 0.28 ms`, `yapfast`: `4.79 ms → 0.12 ms`).
+- **Async Non-Blocking `Downloads` & Recycle Bin (`src/shell/SlotModel.h/.cpp`):**
+  - Added `PrefetchPinnedFoldersAsync` with thread-local WIC `WICBitmapCacheOnLoad` icons and stale-while-revalidate refresh (`Downloads` first hover: `58.07 ms → 4.96 ms`, warm `2.37 ms`).
+- **Pooled `DwmThumbPool` Reuse (`src/shell/DwmThumbPool.h/.cpp`):**
+  - Reuses hidden tool HWNDs (`Prewarm(3)`) across hover transitions while immediately unregistering `HTHUMBNAIL` and hiding on `HideCard`/`HideAll` (`running-app hover: 4.4–9.2 ms → 2.97–3.77 ms`, zero background DWM compositing).
+- **Display-Matched Smooth Animations (`src/shared/RuntimePerfMath.h`, `src/shell/RingOverlay.cpp`, `tools/Build-WinRings.ps1`):**
+  - Added `ComputeAnimTimerIntervalMs` (`6 ms` on 165 Hz displays) + dt-normalized `ComputeExpSmoothingAlpha` + scoped `timeBeginPeriod(1)` active strictly during animation (`winmm.lib`).
+- **Instant On-Demand Software Direct2D Settings Window (`src/host/SettingsWindow.cpp`, `tools/Build-WinRings.ps1`):**
+  - Replaced `D3D11CreateDevice` / DXGI swap chain with on-demand software `ID2D1HwndRenderTarget` (`D2D1_PRESENT_OPTIONS_IMMEDIATELY`), painted Frame 0 before `ShowWindow()`, dropped `d3d11.lib` / `dxgi.lib`, and added `/DELAYLOAD:d2d1.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:comdlg32.dll /DELAYLOAD:winhttp.dll` (`cold open: 183.4 ms → 17.10 ms`, `warm open: 36.69 ms → 11.50 ms`, `0%` GPU and destroyed when closed).
+- **20×–40× Faster Settings Tab Switching & Live Toggle Response (`src/shared/WinRingsDeltaIpc.h`, `src/host/WinRingsHost.cpp`, `src/shell/ShellController.cpp`, `src/host/SettingsWindow.cpp`):**
+  - Added non-blocking in-process `PostMessageW(WINRINGS_MSG_DELTA_ASYNC)` with batch coalescing (`CoalesceDeltaPacket`, preserving `ReloadFromDisk` / `FlushSaveToDisk` barriers).
+  - Reused a single `ID2D1SolidColorBrush` across Settings paints, cached footer `IDWriteTextLayout` widths across `WM_MOUSEMOVE`, and flushed UI changes immediately with `InvalidateNow()`.
+  - Verified live: `General → Appearance` **`539.9 ms → 25.1 ms` (21×)**, `SMenu` profile click **`522.1 ms → 24.1 ms` (22×)**, `Paused → Active` **`1037.1 ms → 24.8 ms` (42×)**.
+
+### Bug Fixes
+- **Fixed Cross-Thread `WM_COPYDATA` ↔ `GetWindowTextW` Deadlock & Lingering Ring Preview (`src/shell/WindowTracker.cpp`, `src/shared/SettingsLayoutMath.h`, `src/host/SettingsWindow.cpp`, `src/shell/ShellController.cpp`):**
+  - Replaced `GetWindowTextLengthW`/`GetWindowTextW` with `InternalGetWindowText` and skipped `WM_GETICON` for same-process windows so enumerating Settings never deadlocks the host thread during `PreviewLiveRing`.
+  - Added `previewMayBeOpen` / `ShouldSendLivePreviewHide` and blocked `PreviewLiveRing` show while paused, eliminating stuck ring overlays after rapid tab switches (`0/10` stuck on stress test).
+- **Unified Settings Typography, Sentence Case & Text-Only Footer (`src/host/SettingsWindow.cpp`):**
+  - Removed rounded button boxes/borders from footer controls (`Active`/`Paused`, `Check for updates`) so all footer items match `v5.0` intensity (`#848490`) with clean text-only hover highlight (`#ECECF4`).
+  - Pixel-leveled top-left tab headers (**`Shortcuts`**, **`Surface texture`**, **`Default` / `SMenu`**) to the exact same font (`12pt` SemiBold), color (`#B8BAC6`), and rect (`x = 180, y = 14..36`) and right-stage headers (**`PIP window preview`**, **`Live ring · <Profile>`**) to `x = 494, y = 22..42`, with consistent sentence case and right-aligned slider percentages across all tabs.
+
+### Tests
+- Added `TestRuntimePerfAndStandaloneMath()` and `TestUpdateCheckMath()` (including `CoalesceDeltaPacket` ordering/barriers and `ShouldSendLivePreviewHide`) to `tests/WinRingsTests.cpp`.
+
+---
+
 ## [v4.2] - 2026-12-20 (Release 4.2 — Orbital Mini-Ring Context Menu, Click-to-Hide, PIP Hover Zoom, MSIX AUMID Pinning, Fast Installer & Single-HWND Glass Cleanup)
 
 ### Issues & Bug Fixes

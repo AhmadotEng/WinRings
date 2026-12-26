@@ -16,19 +16,19 @@ namespace
         return winrings::ShellController::RequestShutdownFromApi(controlWindow) ? TRUE : FALSE;
     }
 
+    BOOL WINAPI ApiStartStandalone(HWND hostWindow)
+    {
+        return winrings::ShellController::StartStandalone(g_shellModule, hostWindow) ? TRUE : FALSE;
+    }
+
     const WinRingsApi g_api = {
         static_cast<UINT32>(sizeof(WinRingsApi)),
         WINRINGS_ABI_VERSION,
         WINRINGS_PRODUCT_VERSION,
         0u,
-        &ApiRequestShutdown
+        &ApiRequestShutdown,
+        &ApiStartStandalone
     };
-
-    DWORD WINAPI BootstrapWorkerProc(void* param)
-    {
-        winrings::ShellController::BootstrapInExplorer(static_cast<HMODULE>(param));
-        return 0;
-    }
 } // namespace
 
 extern "C" const WinRingsApi* WINAPI WinRings_GetApi(UINT32 requestedAbi)
@@ -49,9 +49,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_ATTACH)
     {
         g_shellModule = module;
-        HANDLE thread = CreateThread(nullptr, 0, BootstrapWorkerProc, module, 0, nullptr);
-        if (thread)
-            CloseHandle(thread);
+        DisableThreadLibraryCalls(module);
     }
     return TRUE;
 }

@@ -39,9 +39,25 @@ namespace winrings
         return m_classRegistered;
     }
 
+    void DwmThumbPool::Prewarm(size_t count)
+    {
+        const size_t limit = (std::min)(count, kPoolSize);
+        for (size_t i = 0; i < limit; ++i)
+            EnsureCardCreated(i);
+    }
+
     void DwmThumbPool::Shutdown()
     {
         HideAll();
+        for (auto& slot : m_cards)
+        {
+            if (slot.cardHwnd)
+            {
+                if (IsWindow(slot.cardHwnd))
+                    DestroyWindow(slot.cardHwnd);
+                slot.cardHwnd = nullptr;
+            }
+        }
         m_ownerHwnd = nullptr;
     }
 
@@ -220,10 +236,13 @@ namespace winrings
             slot.thumb = nullptr;
         }
         slot.sourceHwnd = nullptr;
-        if (slot.cardHwnd)
+        if (slot.cardHwnd && IsWindow(slot.cardHwnd))
         {
-            if (IsWindow(slot.cardHwnd))
-                DestroyWindow(slot.cardHwnd);
+            if (slot.visible)
+                ShowWindow(slot.cardHwnd, SW_HIDE);
+        }
+        else
+        {
             slot.cardHwnd = nullptr;
         }
         slot.leftPx = 0;

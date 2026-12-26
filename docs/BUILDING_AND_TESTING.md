@@ -24,7 +24,7 @@ Compiles 4 targets cleanly and writes staged outputs under `build\stage\`:
 | :--- | :--- | :--- |
 | **`[1/4]`** | `build\tests\WinRingsTests.exe` | Links `WinRingsConfig.cpp` + `tests\WinRingsTests.cpp` (`/SUBSYSTEM:CONSOLE`). |
 | **`[2/4]`** | `build\bin\WinRingsShell.dll` | Links `WinRingsConfig.cpp` + all `src\shell\*.cpp` + `WinRingsShell.def` (`D3D11`, `D2D1`, `DWrite`, `DComp`, `DXGI`, `Dwmapi`, `WIC`, `WinHTTP`, `UxTheme`, `WindowsApp`). |
-| **`[3/4]`** | `build\bin\WinRingsHost.exe` | Links `WinRingsConfig.cpp` + `SettingsWindow.cpp` + `WinRingsHost.cpp` + `WinRingsHost.rc` (embeds `winrings_logo.png` as `RT_RCDATA 201`) + `WinRingsHost.manifest` (`D3D11`, `D2D1`, `DWrite`, `DXGI`, `Dwmapi`, `UxTheme`, `ComDlg32`, `Wtsapi32`, `Bcrypt`, `Windowscodecs`). |
+| **`[3/4]`** | `build\bin\WinRingsHost.exe` | Links `WinRingsConfig.cpp` + `SettingsWindow.cpp` + `WinRingsHost.cpp` + `WinRingsHost.rc` (embeds `winrings_logo.png` as `RT_RCDATA 201`) + `WinRingsHost.manifest` (`D3D11`, `DWrite`, `DXGI`, `Dwmapi`, `UxTheme`, `ComDlg32`, `Windowscodecs`). |
 | **`[4/4]`** | `build\bin\WinRingsSetup.exe` | Computes SHA-256 digests of `WinRingsHost.exe` and `WinRingsShell.dll` into `build\gen\payload_hashes.h`, embeds both binaries as `RT_RCDATA` (`101`, `102`), and links `WinRingsSetup.cpp`. |
 
 Staged deliverables:
@@ -50,8 +50,8 @@ Must finish with **`Test-WinRingsProduct: ALL CHECKS PASSED`** across all 5 auto
    - `TestRadialMath` — Sector anchors, `18 DIP` deadzone, outer-arc symmetry, hover corridors, DPI clamping, scroll wrapping.
    - `TestDownloadsAndSubmenuHoverTransitions` — Annular arc band hit-testing, direct switch across main-ring slots, top search arc transition (`-2`), outer reach cap.
    - `TestSearchScoring` — 4-tier matcher (prefix, word/CamelCase, acronym, substring, aliases).
-   - `TestCrashGuard` — 3-in-180s sliding failure window and reset behavior.
    - `TestConfigRoundTrip` — JSON v6 serialization/deserialization, defaults (`TaskbarGlass`, `glassLevel = 50`, `lightDarkMode = 0`, 2 default triggers), clamps, pinned slots & collections, and legacy migration (including `A4SAcrylic` / `A4S` -> `TaskbarGlass`).
+   - `TestRuntimePerfAndStandaloneMath` — Lock-free pointer coordinate packing, folder/TTL caching, shell chrome filtering (keeping `WinRings.SettingsWindow.v1` visible), and live open-Ring slot-sync gating & selection preservation.
    - `TestThemeMaterialEngine` — `TaskbarGlass` wide HostBackdrop curves, `PureMatte` zero-blur tint, arbitrary custom `surfaceColor` / `accentColor` parsing, and `GenerateAcrylicNoiseBgra256` mid-gray peak bounds.
    - `TestTriggerModelAndDeltaIpc` — Key normalization (`RWin`/`RAlt`/`RCtrl`/`RShift`), `FormatTriggerBinding`, `AnalyzeTriggerConflict` notes, and surgical `ApplyDeltaToConfig` updates preserving `pinnedSlots`.
    - `TestSlotMatchingAndPreviews` — Explorer path detection, Downloads/Recycle Bin matching, PiP gating strictly on `SlotKind::App`.
@@ -72,13 +72,11 @@ Must finish with **`Test-WinRingsProduct: ALL CHECKS PASSED`** across all 5 auto
 .\build\stage\WinRings\WinRingsHost.exe --open
 ```
 
-### Opt-In Live Explorer Lifecycle Gate
-> Ensure any previously injected `WinRingsShell.dll` from another folder is exited (`--exit`) before running, because a loaded DLL stays pinned in `explorer.exe` until Explorer restarts.
-
+### Standalone Lifecycle Gate
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\Test-WinRingsLifecycle.ps1 -AllowExplorerInjection
+powershell -ExecutionPolicy Bypass -File .\tools\Test-WinRingsLifecycle.ps1
 ```
-Validates live injection, `--status` readiness (`ring=1`), `--toggle` open/close, `--reload`, `--exit` cleanup, and confirms the original `explorer.exe` PID stays healthy.
+Validates standalone startup (`--no-tray`), `--status` readiness (`ring=1, standalone`), `--toggle` open/close, `--reload`, `--exit` cleanup, and confirms zero `WinRingsShell.dll` injection into `explorer.exe`.
 
 ---
 
@@ -88,6 +86,5 @@ Validates live injection, `--status` readiness (`ring=1`), `--toggle` open/close
 | :--- | :--- | :--- |
 | **User Config** | `%APPDATA%\WinRings\config.json` & `profiles\*.json` | JSON v6 global settings + standalone per-profile pin files (`SwitcherConfig`) |
 | **Favicon Cache** | `%APPDATA%\WinRings\icons\` | Cached website icons downloaded async by `SlotModel::FetchFaviconAsync` |
-| **Diagnostic Log** | `%APPDATA%\WinRings\shell_diag.log` | Host/shell handshake, trigger, DWM/backdrop activation, and error telemetry |
-| **Safety Lock Registry** | `HKCU\Software\WinRings\HostSafety` | `CrashGuard` crash timestamps & `InjectionDisabled` flag (cleared via `--reset-safety`) |
-| **Installed Binaries** | `%LOCALAPPDATA%\WinRings\v1.0.0.0\` | `WinRingsSetup.exe` target installation folder |
+| **Diagnostic Log** | `%APPDATA%\WinRings\shell_diag.log` | Host/shell startup, trigger, DWM/backdrop activation, and error telemetry |
+| **Installed Binaries** | `%LOCALAPPDATA%\Programs\WinRings\` | `WinRingsSetup.exe` per-user installation folder |

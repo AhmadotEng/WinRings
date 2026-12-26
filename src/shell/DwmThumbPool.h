@@ -7,9 +7,10 @@
 
 namespace winrings
 {
-    // Strictly on-demand DWM live thumbnail pool.
-    // Creates zero HWNDs at startup and destroys every preview HWND + HTHUMBNAIL
-    // immediately on HideCard/HideAll so nothing runs in the background when not hovering.
+    // Pooled DWM live thumbnail manager.
+    // Reuses hidden 1x1 tool HWNDs across hover transitions (eliminating CreateWindowExW/DestroyWindow
+    // stalls), while immediately unregistering HTHUMBNAIL + hiding on HideCard/HideAll so zero DWM
+    // thumbnail compositing runs in the background when not hovering.
     class DwmThumbPool
     {
     public:
@@ -22,6 +23,7 @@ namespace winrings
         DwmThumbPool& operator=(const DwmThumbPool&) = delete;
 
         bool Initialize(HINSTANCE instance, HWND ownerHwnd);
+        void Prewarm(size_t count = 3);
         void Shutdown();
 
         // Attempts to display a live DWM thumbnail strictly inside the given viewport rect.

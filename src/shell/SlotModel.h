@@ -28,6 +28,7 @@ namespace winrings
         std::wstring sourceProfileId;
         bool runAsAdmin = false;
         int maxFolderItems = 8;
+        bool folderSubItemsLoaded = false;
         std::wstring arguments;
         std::vector<WindowEntry> windows;
         std::vector<RingSlot> subItems;
@@ -63,6 +64,16 @@ namespace winrings
             IWICImagingFactory* wicFactory,
             const AppIndex* appIndex = nullptr,
             const std::wstring& sourceProfileId = L"default");
+
+        static void EnsureFolderSubItemsLoaded(
+            RingSlot& folderSlot,
+            WindowTracker& tracker,
+            HWND notifyHwnd = nullptr,
+            UINT notifyMsg = 0);
+        static void PrefetchPinnedFoldersAsync(
+            const SwitcherConfig& config,
+            HWND notifyHwnd = nullptr,
+            UINT notifyMsg = 0);
 
         static bool ExplorerWindowMatchesFolder(const std::wstring& windowTitle, const std::wstring& expandedFolderPath);
         static bool ExplorerWindowMatchesRecycleBin(const std::wstring& windowTitle, const std::wstring& localizedRecycleBinName = L"Recycle Bin");

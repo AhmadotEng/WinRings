@@ -132,4 +132,11 @@ namespace winrings
         const wchar_t* b = nextProfileId ? nextProfileId : L"";
         return _wcsicmp(a, b) != 0;
     }
+
+    inline bool ShouldSendLivePreviewHide(
+        bool livePreviewSent,
+        bool previewMayBeOpen) noexcept
+    {
+        return livePreviewSent || previewMayBeOpen;
+    }
 } // namespace winrings

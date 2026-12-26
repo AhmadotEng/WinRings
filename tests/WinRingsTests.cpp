@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <string>
 
-#include "../src/shared/CrashGuard.h"
 #include "../src/shared/IconScaleMath.h"
 #include "../src/shared/MouseSafetyMath.h"
 #include "../src/shared/OrbitalMenuMath.h"
@@ -12,10 +11,12 @@
 #include "../src/shared/SetupPlanMath.h"
 #include "../src/shared/RadialMath.h"
 #include "../src/shared/RingThemeEngine.h"
+#include "../src/shared/RuntimePerfMath.h"
 #include "../src/shared/SearchMatch.h"
 #include "../src/shared/SettingsLayoutMath.h"
 #include "../src/shared/SlotMatching.h"
 #include "../src/shared/TriggerModel.h"
+#include "../src/shared/UpdateCheckMath.h"
 #include "../src/shared/WindowVisibilityMath.h"
 #include "../src/shared/WinRingsConfig.h"
 #include "../src/shared/WinRingsDeltaIpc.h"
@@ -464,22 +465,6 @@ static void TestDownloadsAndSubmenuHoverTransitions()
         stepPointer(kCenter);
         CHECK(selectedSlot == -1 && expandedSlot == -1 && selectedSub == -1);
     }
-}
-
-static void TestCrashGuard()
-{
-    CrashGuardState s{};
-    s = AdvanceCrashGuard(s, true, 1000);
-    CHECK(!s.disabled && s.abnormalExitCount == 1);
-    s = AdvanceCrashGuard(s, true, 2000);
-    CHECK(!s.disabled && s.abnormalExitCount == 2);
-    s = AdvanceCrashGuard(s, false, 2001);
-    CHECK(!s.disabled && s.abnormalExitCount == 2);
-    s = AdvanceCrashGuard(s, true, 1000 + kCrashLoopWindow100ns + 5000);
-    CHECK(!s.disabled && s.abnormalExitCount == 1);
-    s = AdvanceCrashGuard(s, true, 1000 + kCrashLoopWindow100ns + 6000);
-    s = AdvanceCrashGuard(s, true, 1000 + kCrashLoopWindow100ns + 7000);
-    CHECK(s.disabled && s.abnormalExitCount == 3);
 }
 
 static void TestSearchScoring()
@@ -2054,12 +2039,254 @@ static void TestOrbitalMenuMath()
     CHECK(g8.orbitRadiusDip >= g8.haloInnerRadiusDip + g8.buttonRadiusDip + 3.0);
 }
 
+static void TestRuntimePerfAndStandaloneMath()
+{
+    // 1. Lock-free pointer coordinate packing handles negative multi-monitor and 4K+ coords losslessly
+    const std::pair<int32_t, int32_t> coords[] = {
+        { 0, 0 },
+        { 1920, 1080 },
+        { -1920, -1080 },
+        { -1, 3840 },
+        { 7680, -2160 },
+        { INT32_MIN, INT32_MAX }
+    };
+    for (const auto& [inX, inY] : coords)
+    {
+        const uint64_t packed = PackPointerCoords(inX, inY);
+        int32_t outX = 0, outY = 0;
+        UnpackPointerCoords(packed, outX, outY);
+        CHECK(outX == inX && outY == inY);
+    }
+
+    // 2. Folder scan cache reuses when ftLastWriteTime unchanged & within TTL, invalidates immediately on change
+    CHECK(!ShouldReuseFolderCache(false, 100ull, 100ull, 5000ull, 4000ull, 15000ull));
+    CHECK(ShouldReuseFolderCache(true, 100ull, 100ull, 5000ull, 4000ull, 15000ull));
+    CHECK(!ShouldReuseFolderCache(true, 100ull, 101ull, 5000ull, 4000ull, 15000ull));
+    CHECK(!ShouldReuseFolderCache(true, 100ull, 0ull, 5000ull, 4000ull, 15000ull));
+    CHECK(!ShouldReuseFolderCache(true, 100ull, 100ull, 20000ull, 4000ull, 15000ull));
+    CHECK(!ShouldReuseFolderCache(true, 100ull, 100ull, 3000ull, 4000ull, 15000ull));
+
+    // 3. TTL cache helper (Recycle Bin & System Theme/Accent)
+    CHECK(!ShouldReuseTtlCache(false, 5000ull, 4000ull, 3000ull));
+    CHECK(ShouldReuseTtlCache(true, 5000ull, 4000ull, 3000ull));
+    CHECK(!ShouldReuseTtlCache(true, 7000ull, 4000ull, 3000ull));
+    CHECK(!ShouldReuseTtlCache(true, 3999ull, 4000ull, 3000ull));
+
+    // 4. Stock Windows, internal WinRings overlays, and WinRust shell chrome filtering
+    //    must keep real user apps AND WinRings Settings visible on the Ring!
+    CHECK(IsIgnoredShellWindowClass(L"Progman"));
+    CHECK(IsIgnoredShellWindowClass(L"Shell_TrayWnd"));
+    CHECK(IsIgnoredShellWindowClass(L"WinRings.Overlay.v1"));
+    CHECK(IsIgnoredShellWindowClass(L"WinRings.TrayFlyout.v1"));
+    CHECK(IsIgnoredShellWindowClass(L"WinRings.ContextFlyout.v1"));
+    CHECK(IsIgnoredShellWindowClass(L"WinRings.ThumbCard.v1"));
+    CHECK(IsIgnoredShellWindowClass(L"WinRings.Host.Window.v1"));
+    CHECK(IsIgnoredShellWindowClass(L"WinRings.Shell.Control.v1"));
+    CHECK(IsIgnoredShellWindowClass(L"WinRings.Preview.Control.v1"));
+    CHECK(IsIgnoredShellWindowClass(L"WinRustTaskbar"));
+    CHECK(IsIgnoredShellWindowClass(L"winrust_panel"));
+    CHECK(!IsIgnoredShellWindowClass(L"WinRings.SettingsWindow.v1"));
+    CHECK(!IsIgnoredShellWindowClass(L"Chrome_WidgetWin_1"));
+    CHECK(!IsIgnoredShellWindowClass(L"CabinetWClass"));
+
+    CHECK(IsIgnoredShellChromeExeName(L"WinRust.exe"));
+    CHECK(IsIgnoredShellChromeExeName(L"winrust-shell.exe"));
+    CHECK(!IsIgnoredShellChromeExeName(L"explorer.exe"));
+    CHECK(!IsIgnoredShellChromeExeName(L"chrome.exe"));
+
+    // 5. Live open-Ring refresh gating, list-signature change detection, and selection preservation
+    CHECK(ShouldRunLiveSlotRefresh(true, false, false, false));
+    CHECK(!ShouldRunLiveSlotRefresh(false, false, false, false));
+    CHECK(!ShouldRunLiveSlotRefresh(true, true, false, false));
+    CHECK(!ShouldRunLiveSlotRefresh(true, false, true, false));
+    CHECK(!ShouldRunLiveSlotRefresh(true, false, false, true));
+
+    const std::vector<LiveSlotDigest> baseSlots = {
+        { L"pin-1", L"Arke", true, false, 1u, 101ull },
+        { L"run-riot", L"Riot Client", false, true, 1u, 202ull }
+    };
+    const uint64_t sigBase = ComputeLiveSlotListSignature(baseSlots);
+    CHECK(sigBase == ComputeLiveSlotListSignature(baseSlots));
+
+    std::vector<LiveSlotDigest> addedSettings = baseSlots;
+    addedSettings.push_back(LiveSlotDigest{ L"run-winrings", L"WinRings", false, false, 1u, 303ull });
+    CHECK(ComputeLiveSlotListSignature(addedSettings) != sigBase);
+
+    std::vector<LiveSlotDigest> frontChanged = baseSlots;
+    frontChanged[1].isFrontmost = false;
+    CHECK(ComputeLiveSlotListSignature(frontChanged) != sigBase);
+
+    std::vector<LiveSlotDigest> winChanged = baseSlots;
+    winChanged[1].windowCount = 2u;
+    CHECK(ComputeLiveSlotListSignature(winChanged) != sigBase);
+
+    std::vector<LiveSlotDigest> minChanged = baseSlots;
+    minChanged[1].windowsHash = 203ull;
+    CHECK(ComputeLiveSlotListSignature(minChanged) != sigBase);
+
+    const std::vector<std::wstring> updatedIds = { L"pin-1", L"run-winrings", L"run-riot" };
+    CHECK(ResolveSelectedIndexAfterLiveSync(L"run-riot", updatedIds) == 2);
+    CHECK(ResolveSelectedIndexAfterLiveSync(L"pin-1", updatedIds) == 0);
+    CHECK(ResolveSelectedIndexAfterLiveSync(L"run-closed", updatedIds) == -1);
+    CHECK(ResolveSelectedIndexAfterLiveSync(L"", updatedIds) == -1);
+
+    // 6. Display-matched animation interval and frame-rate-independent exponential smoothing
+    CHECK(ComputeAnimTimerIntervalMs(60u) == 16u);
+    CHECK(ComputeAnimTimerIntervalMs(120u) == 8u);
+    CHECK(ComputeAnimTimerIntervalMs(144u) == 7u);
+    CHECK(ComputeAnimTimerIntervalMs(165u) == 6u);
+    CHECK(ComputeAnimTimerIntervalMs(240u) == 4u);
+    CHECK(ComputeAnimTimerIntervalMs(360u) == 4u);
+    CHECK(ComputeAnimTimerIntervalMs(0u) == 16u);
+
+    const double a60 = ComputeExpSmoothingAlpha(1.0 / 60.0, 26.0);
+    CHECK(a60 > 0.34 && a60 < 0.37);
+    // 100ms elapsed via 6 steps @ 60Hz vs 16.5 steps @ 165Hz must converge identically!
+    double v60 = 0.0;
+    for (int i = 0; i < 6; ++i) v60 += (1.0 - v60) * ComputeExpSmoothingAlpha(0.1 / 6.0, 26.0);
+    double v165 = 0.0;
+    for (int i = 0; i < 16; ++i) v165 += (1.0 - v165) * ComputeExpSmoothingAlpha(0.1 / 16.0, 26.0);
+    CHECK(std::abs(v60 - v165) < 0.001);
+}
+
+static void TestUpdateCheckMath()
+{
+    // 1. SemVer parsing & normalization (v4.2 == 4.2.0.0)
+    const ParsedSemVer v42 = ParseVersionString(L"v4.2");
+    const ParsedSemVer v4200 = ParseVersionString(L"4.2.0.0");
+    const ParsedSemVer v421 = ParseVersionString(L"v4.2.1");
+    const ParsedSemVer v410 = ParseVersionString(L"v4.10");
+    const ParsedSemVer v43Beta = ParseVersionString(L"v4.3-beta.1");
+    const ParsedSemVer v43 = ParseVersionString(L"v4.3");
+
+    CHECK(v42.valid && v42.parts[0] == 4 && v42.parts[1] == 2 && v42.parts[2] == 0 && v42.parts[3] == 0);
+    CHECK(v4200.valid && CompareVersions(v42, v4200) == 0);
+    CHECK(!IsUpdateNewer(L"4.2.0.0", L"v4.2"));
+    CHECK(!IsUpdateNewer(L"4.2", L"v4.2"));
+    CHECK(!IsUpdateNewer(L"4.2", L"v4.1.9"));
+    CHECK(IsUpdateNewer(L"4.2", L"v4.2.1"));
+    CHECK(IsUpdateNewer(L"4.2", L"v4.3"));
+    CHECK(IsUpdateNewer(L"4.2", L"v4.10"));
+    CHECK(CompareVersions(v410, v421) > 0);
+    CHECK(v43Beta.valid && v43Beta.isPrerelease);
+    CHECK(CompareVersions(v43, v43Beta) > 0);
+    CHECK(!ParseVersionString(L"").valid);
+    CHECK(!ParseVersionString(L"v").valid);
+    CHECK(!ParseVersionString(L"v4.").valid);
+    CHECK(!ParseVersionString(L"not-a-version").valid);
+    CHECK(FormatDisplayVersionTag(L"4.3") == L"v4.3");
+    CHECK(FormatDisplayVersionTag(L"V4.3.1") == L"v4.3.1");
+
+    // 2. GitHub Releases API JSON parsing (including nested strings with braces/quotes)
+    const std::string sampleJson = R"({
+      "url": "https://api.github.com/repos/AhmadotEng/WinRings/releases/123",
+      "html_url": "https://github.com/AhmadotEng/WinRings/releases/tag/v4.3",
+      "tag_name": "v4.3",
+      "draft": false,
+      "prerelease": false,
+      "body": "Notes with \"quotes\" and {braces} and [brackets] inside.",
+      "assets": [
+        {
+          "name": "checksums.txt",
+          "size": 128,
+          "browser_download_url": "https://github.com/AhmadotEng/WinRings/releases/download/v4.3/checksums.txt"
+        },
+        {
+          "name": "WinRingsSetup.exe",
+          "size": 1048576,
+          "uploader": { "login": "AhmadotEng", "id": 1 },
+          "browser_download_url": "https://github.com/AhmadotEng/WinRings/releases/download/v4.3/WinRingsSetup.exe"
+        }
+      ]
+    })";
+    const GitHubReleaseInfo rel = ParseGitHubLatestReleaseJson(sampleJson);
+    CHECK(rel.valid);
+    CHECK(!rel.isDraft && !rel.isPrerelease);
+    CHECK(rel.tagName == L"v4.3");
+    CHECK(rel.htmlUrl == L"https://github.com/AhmadotEng/WinRings/releases/tag/v4.3");
+    CHECK(rel.assetName == L"WinRingsSetup.exe");
+    CHECK(rel.assetSize == 1048576ull);
+    CHECK(rel.downloadUrl == L"https://github.com/AhmadotEng/WinRings/releases/download/v4.3/WinRingsSetup.exe");
+
+    // Malformed / non-release JSON must fail cleanly
+    CHECK(!ParseGitHubLatestReleaseJson(R"({"message":"Not Found"})").valid);
+    CHECK(!ParseGitHubLatestReleaseJson("").valid);
+
+    // 3. Trusted HTTPS download URL validation
+    CHECK(IsTrustedUpdateDownloadUrl(L"https://github.com/AhmadotEng/WinRings/releases/download/v4.3/WinRingsSetup.exe"));
+    CHECK(IsTrustedUpdateDownloadUrl(L"https://objects.githubusercontent.com/github-production-release-asset/123?sig=abc"));
+    CHECK(IsTrustedUpdateDownloadUrl(L"https://release-assets.githubusercontent.com/foo/WinRingsSetup.exe"));
+    CHECK(!IsTrustedUpdateDownloadUrl(L"http://github.com/AhmadotEng/WinRings/releases/download/v4.3/WinRingsSetup.exe"));
+    CHECK(!IsTrustedUpdateDownloadUrl(L"https://evilgithubusercontent.com/WinRingsSetup.exe"));
+    CHECK(!IsTrustedUpdateDownloadUrl(L"https://github.com@evil.com/WinRingsSetup.exe"));
+    CHECK(!IsTrustedUpdateDownloadUrl(L"https://github.com:8443/WinRingsSetup.exe"));
+    CHECK(!IsTrustedUpdateDownloadUrl(L"file:///C:/WinRingsSetup.exe"));
+
+    // 4. PE prefix check & silent installer command line preservation
+    const uint8_t validPe[64] = { 'M', 'Z', 0x90, 0x00 };
+    const uint8_t htmlPage[64] = { '<', '!', 'D', 'O' };
+    CHECK(IsValidPeExecutablePrefix(validPe, sizeof(validPe)));
+    CHECK(!IsValidPeExecutablePrefix(htmlPage, sizeof(htmlPage)));
+    CHECK(!IsValidPeExecutablePrefix(validPe, 16));
+
+    CHECK(BuildSilentUpdateCommandLine(L"C:\\Temp\\WinRingsSetup.exe", true, false) ==
+          L"\"C:\\Temp\\WinRingsSetup.exe\" --install --silent");
+    CHECK(BuildSilentUpdateCommandLine(L"C:\\Temp\\WinRingsSetup.exe", false, true) ==
+          L"\"C:\\Temp\\WinRingsSetup.exe\" --install --silent --no-startup --desktop-shortcut");
+
+    // 5. Footer label & clickability state machine
+    CHECK(IsUpdateFooterActionClickable(UpdateUiState::Idle));
+    CHECK(!IsUpdateFooterActionClickable(UpdateUiState::Checking));
+    CHECK(IsUpdateFooterActionClickable(UpdateUiState::UpToDate));
+    CHECK(IsUpdateFooterActionClickable(UpdateUiState::UpdateAvailable));
+    CHECK(!IsUpdateFooterActionClickable(UpdateUiState::Downloading));
+    CHECK(!IsUpdateFooterActionClickable(UpdateUiState::Installing));
+    CHECK(IsUpdateFooterActionClickable(UpdateUiState::Error));
+
+    CHECK(FormatUpdateFooterLabel(UpdateUiState::Idle, L"", -1) == L"Check for updates");
+    CHECK(FormatUpdateFooterLabel(UpdateUiState::UpToDate, L"v4.2", -1) == L"Up to date");
+    CHECK(FormatUpdateFooterLabel(UpdateUiState::UpdateAvailable, L"v4.3", -1) == L"Update to v4.3");
+    CHECK(FormatUpdateFooterLabel(UpdateUiState::Downloading, L"v4.3", 48) == L"Downloading 48%\u2026");
+    CHECK(FormatUpdateFooterLabel(UpdateUiState::Downloading, L"v4.3", -1) == L"Downloading\u2026");
+    CHECK(FormatUpdateFooterLabel(UpdateUiState::Error, L"", -1) == L"Update check failed");
+
+    // 6. Async delta queue coalescing & guaranteed live preview hide
+    std::vector<WinRingsDeltaPacket> batch;
+    SwitcherConfig look1 = SwitcherConfig::CreateDefault();
+    look1.glassLevel = 20;
+    SwitcherConfig look2 = look1;
+    look2.glassLevel = 80;
+    CoalesceDeltaPacket(batch, MakeLookDelta(look1));
+    CoalesceDeltaPacket(batch, MakePreviewDelta(true, 500, 300, L"default"));
+    CoalesceDeltaPacket(batch, MakeLookDelta(look2));
+    CoalesceDeltaPacket(batch, MakePreviewDelta(false, 0, 0, L"default"));
+    CHECK(batch.size() == 2);
+    CHECK(batch[0].op == DeltaOp::SetLook && batch[0].glassLevel == 80);
+    CHECK(batch[1].op == DeltaOp::PreviewLiveRing && batch[1].intParam == 0);
+
+    // ReloadFromDisk acts as an ordering barrier so later updates do not overwrite pre-reload ops
+    CoalesceDeltaPacket(batch, MakeReloadFromDiskDelta(L"SMenu"));
+    CoalesceDeltaPacket(batch, MakePreviewDelta(true, 600, 320, L"SMenu"));
+    CHECK(batch.size() == 4);
+    CHECK(batch[2].op == DeltaOp::ReloadFromDisk);
+    CHECK(batch[3].op == DeltaOp::PreviewLiveRing && batch[3].intParam == 1);
+
+    // Paused toggles collapse cleanly to the latest state
+    std::vector<WinRingsDeltaPacket> pauseBatch;
+    CoalesceDeltaPacket(pauseBatch, MakeSimpleDelta(DeltaOp::SetRingPaused, 1u));
+    CoalesceDeltaPacket(pauseBatch, MakeSimpleDelta(DeltaOp::SetRingPaused, 0u));
+    CHECK(pauseBatch.size() == 1 && pauseBatch[0].op == DeltaOp::SetRingPaused && pauseBatch[0].intParam == 0u);
+
+    CHECK(ShouldSendLivePreviewHide(true, false));
+    CHECK(ShouldSendLivePreviewHide(false, true));
+    CHECK(!ShouldSendLivePreviewHide(false, false));
+}
+
 int wmain()
 {
     TestRadialMath();
     TestDownloadsAndSubmenuHoverTransitions();
     TestSearchScoring();
-    TestCrashGuard();
     TestConfigRoundTrip();
     TestPerProfileConfigFiles();
     TestPointerGlideSafety();
@@ -2078,6 +2305,8 @@ int wmain()
     TestWindowVisibilityAndLaunchForeground();
     TestContextFlyoutRadialPlacement();
     TestOrbitalMenuMath();
+    TestRuntimePerfAndStandaloneMath();
+    TestUpdateCheckMath();
 
     if (g_failures == 0)
     {

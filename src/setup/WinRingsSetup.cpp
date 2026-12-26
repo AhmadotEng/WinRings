@@ -790,7 +790,7 @@ namespace
 
         emit(84, L"Registering WinRings with Windows & creating shortcuts\u2026");
         WriteWindowsRegistration(installDir, req.addStartup, totalBytes);
-        RegDeleteTreeW(HKEY_CURRENT_USER, WINRINGS_HOST_SAFETY_REGISTRY_W);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\WinRings\\HostSafety");
 
         const std::wstring hostExe = installDir + L"\\" + WINRINGS_HOST_FILENAME_W;
         const std::wstring smLink = GetStartMenuShortcutPath();
@@ -857,7 +857,7 @@ namespace
         ConfigureStartupRegistry(L"", false);
         RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallRegSubkey);
         RegDeleteTreeW(HKEY_CURRENT_USER, kAppPathsRegSubkey);
-        RegDeleteTreeW(HKEY_CURRENT_USER, WINRINGS_HOST_SAFETY_REGISTRY_W);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\WinRings\\HostSafety");
 
         const std::wstring smLink = GetStartMenuShortcutPath();
         if (!smLink.empty())
@@ -1293,7 +1293,7 @@ namespace
                         L"Start WinRings automatically at sign-in",
                         L"Create Desktop shortcut",
                         L"Launch WinRings after installation",
-                        L"Refresh Windows Explorer now to activate update"
+                        L"Refresh Windows Explorer to unload legacy shell DLL"
                     };
                     const bool vals[4] = { optStartup, optDesktop, optLaunch, optRestartExplorer };
                     for (int i = 0; i < lo.optCount; ++i)

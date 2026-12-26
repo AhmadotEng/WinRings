@@ -14,6 +14,7 @@
 
 #include "../shared/IconScaleMath.h"
 #include "../shared/RadialMath.h"
+#include "../shared/RuntimePerfMath.h"
 #include "../shared/SlotMatching.h"
 #include "../shared/WindowVisibilityMath.h"
 #include "../shared/WinRingsIdentity.h"
@@ -25,8 +26,13 @@ namespace winrings
     namespace
     {
         constexpr UINT_PTR kGlideTimerId = 9001;
+        constexpr UINT_PTR kLaunchPromoteTimerId = 9002;
         constexpr UINT kGlideStepMs = 10;
         constexpr int kGlideTotalSteps = 16;
+        constexpr DWORD kEventObjectCloaked = 0x8017u;
+        constexpr DWORD kEventObjectUncloaked = 0x8018u;
+        constexpr ULONG_PTR kWinRingsInjectedExtra = 0x5752494Eu; // 'WRIN' (ignored by InputEngine)
+        constexpr WORD kForegroundUnlockVk = 0xE8; // VK_NONAME harmless unlock tap
 
         std::wstring ToLowerCopy(std::wstring s)
         {
@@ -108,17 +114,7 @@ namespace winrings
 
         bool IsIgnoredShellClass(const wchar_t* cls) noexcept
         {
-            return _wcsicmp(cls, L"Progman") == 0 ||
-                _wcsicmp(cls, L"WorkerW") == 0 ||
-                _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
-                _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-                _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-                _wcsicmp(cls, WINRINGS_OVERLAY_CLASS_W) == 0 ||
-                _wcsicmp(cls, L"WinRings.TrayFlyout.v1") == 0 ||
-                _wcsicmp(cls, L"WinRings.ContextFlyout.v1") == 0 ||
-                _wcsicmp(cls, WINRINGS_THUMBCARD_CLASS_W) == 0 ||
-                _wcsicmp(cls, WINRINGS_HOST_WINDOW_CLASS_W) == 0 ||
-                _wcsicmp(cls, WINRINGS_SHELL_CONTROL_CLASS_W) == 0;
+            return cls && IsIgnoredShellWindowClass(cls);
         }
 
         int GetWicBitmapWidthPx(IWICBitmapSource* src) noexcept
@@ -224,9 +220,10 @@ namespace winrings
         Shutdown();
     }
 
-    bool WindowTracker::Initialize(HWND eventWindow)
+    bool WindowTracker::Initialize(HWND eventWindow, std::function<void()> onWindowsChanged)
     {
         m_eventWindow = eventWindow;
+        m_onWindowsChanged = std::move(onWindowsChanged);
         s_instance = this;
 
         CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -234,10 +231,9 @@ namespace winrings
 
         SeedMruFromEnumWindows();
 
-        if (m_eventWindow)
-        {
-            m_shellHookRegistered = RegisterShellHookWindow(m_eventWindow) != FALSE;
-        }
+        // Always-on lightweight foreground tracker (zero reliance on explorer.exe / RegisterShellHookWindow).
+        // Lifecycle hooks (SHOW/HIDE/DESTROY/NAMECHANGE/MINIMIZE/CLOAK) are armed on-demand only while the
+        // Ring is open or during the brief post-launch foreground promotion window, keeping idle CPU at ~0%.
         m_fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
             nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD);
 
@@ -250,35 +246,173 @@ namespace winrings
     void WindowTracker::Shutdown()
     {
         CancelPointerGlide();
+        if (m_eventWindow)
+            KillTimer(m_eventWindow, kLaunchPromoteTimerId);
+        m_liveNotifyEnabled = false;
+        m_pendingLaunchExpireTick = 0;
+        UnhookLiveWindowHooks();
         if (m_fgHook)
         {
             UnhookWinEvent(m_fgHook);
             m_fgHook = nullptr;
         }
-        if (m_shellHookRegistered && m_eventWindow)
-        {
-            DeregisterShellHookWindow(m_eventWindow);
-            m_shellHookRegistered = false;
-        }
         m_iconCache.clear();
         m_iconMissUntil.clear();
+        m_knownTopWindows.clear();
         m_mruOrder.clear();
-        m_pendingLaunchExpireTick = 0;
+        m_onWindowsChanged = nullptr;
         m_wicFactory.Reset();
         if (s_instance == this)
             s_instance = nullptr;
         m_eventWindow = nullptr;
     }
 
+    void WindowTracker::UnhookLiveWindowHooks() noexcept
+    {
+        if (m_liveMinHook) { UnhookWinEvent(m_liveMinHook); m_liveMinHook = nullptr; }
+        if (m_liveObjHook) { UnhookWinEvent(m_liveObjHook); m_liveObjHook = nullptr; }
+        if (m_liveNameHook) { UnhookWinEvent(m_liveNameHook); m_liveNameHook = nullptr; }
+        if (m_liveCloakHook) { UnhookWinEvent(m_liveCloakHook); m_liveCloakHook = nullptr; }
+    }
+
+    void WindowTracker::SyncLiveWindowHooks() noexcept
+    {
+        const bool needLive = m_liveNotifyEnabled || (m_pendingLaunchExpireTick > 0);
+        if (!needLive)
+        {
+            UnhookLiveWindowHooks();
+            return;
+        }
+        constexpr DWORD kFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD;
+        if (!m_liveMinHook)
+        {
+            m_liveMinHook = SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEventProc, 0, 0, kFlags);
+        }
+        if (!m_liveObjHook)
+        {
+            m_liveObjHook = SetWinEventHook(
+                EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, WinEventProc, 0, 0, kFlags);
+        }
+        if (!m_liveNameHook)
+        {
+            m_liveNameHook = SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, kFlags);
+        }
+        if (!m_liveCloakHook)
+        {
+            m_liveCloakHook = SetWinEventHook(
+                kEventObjectCloaked, kEventObjectUncloaked, nullptr, WinEventProc, 0, 0, kFlags);
+        }
+    }
+
+    void WindowTracker::SetLiveWindowNotifyEnabled(bool enabled) noexcept
+    {
+        if (m_liveNotifyEnabled == enabled)
+            return;
+        m_liveNotifyEnabled = enabled;
+        SyncLiveWindowHooks();
+    }
+
+    void WindowTracker::OnLaunchPromoteTimerTick() noexcept
+    {
+        if (m_pendingLaunchExpireTick > 0 && GetTickCount64() >= m_pendingLaunchExpireTick)
+        {
+            m_pendingLaunchExpireTick = 0;
+            SyncLiveWindowHooks();
+        }
+    }
+
     void CALLBACK WindowTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
-        LONG idObject, LONG, DWORD, DWORD)
+        LONG idObject, LONG idChild, DWORD, DWORD)
     {
         try
         {
-            if (event == EVENT_SYSTEM_FOREGROUND && idObject == OBJID_WINDOW && s_instance && hwnd)
-                s_instance->OnWinEventForeground(hwnd);
+            if (!s_instance || !hwnd || idObject != OBJID_WINDOW || idChild != CHILDID_SELF)
+                return;
+            s_instance->HandleWinEvent(event, hwnd);
         }
         catch (...) {}
+    }
+
+    void WindowTracker::HandleWinEvent(DWORD event, HWND hwnd)
+    {
+        if (event == EVENT_SYSTEM_FOREGROUND)
+        {
+            OnWinEventForeground(hwnd);
+            if (m_liveNotifyEnabled && m_onWindowsChanged && IsWindow(hwnd))
+            {
+                wchar_t cls[128]{};
+                GetClassNameW(hwnd, cls, _countof(cls));
+                if (!IsIgnoredShellClass(cls))
+                    m_onWindowsChanged();
+            }
+            return;
+        }
+
+        if (event == EVENT_OBJECT_DESTROY)
+        {
+            const bool wasKnown = (m_knownTopWindows.erase(hwnd) > 0);
+            RemoveFromMru(hwnd);
+            if (wasKnown && m_liveNotifyEnabled && m_onWindowsChanged)
+                m_onWindowsChanged();
+            return;
+        }
+
+        if (!IsWindow(hwnd) || GetAncestor(hwnd, GA_ROOT) != hwnd)
+            return;
+
+        wchar_t cls[128]{};
+        GetClassNameW(hwnd, cls, _countof(cls));
+        if (IsIgnoredShellClass(cls))
+            return;
+
+        if (m_pendingLaunchExpireTick > 0 &&
+            (event == EVENT_OBJECT_SHOW || event == kEventObjectUncloaked || event == EVENT_OBJECT_NAMECHANGE))
+        {
+            const ULONGLONG nowTick = GetTickCount64();
+            if (nowTick > m_pendingLaunchExpireTick)
+            {
+                m_pendingLaunchExpireTick = 0;
+                SyncLiveWindowHooks();
+            }
+            else
+            {
+                std::wstring title;
+                std::wstring exePath;
+                DWORD pid = 0;
+                const bool eligible = IsEligibleWindow(hwnd, GetShellWindow(), nullptr, 0, title, pid, exePath);
+                if (ShouldPromoteNewlyCreatedWindowToForeground(nowTick, m_pendingLaunchExpireTick, eligible))
+                {
+                    m_pendingLaunchExpireTick = 0;
+                    if (m_eventWindow)
+                        KillTimer(m_eventWindow, kLaunchPromoteTimerId);
+                    SyncLiveWindowHooks();
+                    PromoteInMru(hwnd);
+                    if (GetForegroundWindow() != hwnd)
+                        ActivateWindow(hwnd, false, false);
+                }
+            }
+        }
+
+        if (!m_liveNotifyEnabled || !m_onWindowsChanged)
+            return;
+
+        if (event == EVENT_OBJECT_HIDE || event == kEventObjectCloaked)
+        {
+            if (m_knownTopWindows.count(hwnd) != 0)
+                m_onWindowsChanged();
+            return;
+        }
+
+        const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0)
+            return;
+
+        if (event == EVENT_OBJECT_SHOW || event == kEventObjectUncloaked)
+            PromoteInMru(hwnd);
+
+        m_onWindowsChanged();
     }
 
     void WindowTracker::OnWinEventForeground(HWND hwnd)
@@ -297,42 +431,6 @@ namespace winrings
             m_lastActiveWindow = hwnd;
         }
         PromoteInMru(hwnd);
-    }
-
-    void WindowTracker::OnShellHookMessage(WPARAM eventCode, LPARAM lParam)
-    {
-        HWND hwnd = reinterpret_cast<HWND>(lParam);
-        if (!hwnd)
-            return;
-        if (eventCode == HSHELL_WINDOWACTIVATED || eventCode == HSHELL_RUDEAPPACTIVATED)
-            OnWinEventForeground(hwnd);
-        else if (eventCode == HSHELL_WINDOWDESTROYED)
-            RemoveFromMru(hwnd);
-        else if (eventCode == HSHELL_WINDOWCREATED)
-        {
-            PromoteInMru(hwnd);
-            if (m_pendingLaunchExpireTick > 0)
-            {
-                const ULONGLONG nowTick = GetTickCount64();
-                if (nowTick > m_pendingLaunchExpireTick)
-                {
-                    m_pendingLaunchExpireTick = 0;
-                }
-                else
-                {
-                    std::wstring title;
-                    std::wstring exePath;
-                    DWORD pid = 0;
-                    const bool eligible = IsEligibleWindow(hwnd, GetShellWindow(), nullptr, 0, title, pid, exePath);
-                    if (ShouldPromoteNewlyCreatedWindowToForeground(nowTick, m_pendingLaunchExpireTick, eligible))
-                    {
-                        m_pendingLaunchExpireTick = 0;
-                        if (GetForegroundWindow() != hwnd)
-                            ActivateWindow(hwnd, false, false);
-                    }
-                }
-            }
-        }
     }
 
     void WindowTracker::RecordForegroundBeforeOpen(HWND ignoreOverlayHwnd)
@@ -462,14 +560,14 @@ namespace winrings
         if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)
             return false;
 
-        const int len = GetWindowTextLengthW(hwnd);
-        if (len <= 0)
-            return false;
-        std::wstring title(static_cast<size_t>(len) + 1, L'\0');
-        const int actual = GetWindowTextW(hwnd, title.data(), static_cast<int>(title.size()));
+        // Use InternalGetWindowText instead of GetWindowTextLengthW/GetWindowTextW so enumerating
+        // windows owned by another thread in the same process (e.g. WinRings Settings) NEVER sends
+        // synchronous WM_GETTEXTLENGTH/WM_GETTEXT and cannot deadlock cross-thread IPC.
+        wchar_t titleBuf[512]{};
+        const int actual = InternalGetWindowText(hwnd, titleBuf, _countof(titleBuf));
         if (actual <= 0)
             return false;
-        title.resize(static_cast<size_t>(actual));
+        std::wstring title(titleBuf, static_cast<size_t>(actual));
 
         // Trim whitespace
         while (!title.empty() && std::iswspace(title.back())) title.pop_back();
@@ -495,6 +593,11 @@ namespace winrings
         outPid = pid;
         outTitle = std::move(title);
         outExePath = TryGetProcessImagePath(pid);
+        if ((exStyle & WS_EX_APPWINDOW) == 0 && !outExePath.empty() &&
+            IsIgnoredShellChromeExeName(FileNameOf(outExePath)))
+        {
+            return false;
+        }
         return true;
     }
 
@@ -731,12 +834,15 @@ namespace winrings
             return TRUE;
         }, reinterpret_cast<LPARAM>(&addCandidate));
 
+        m_knownTopWindows.clear();
         for (auto& g : ctx.groups)
         {
             std::stable_sort(g.windows.begin(), g.windows.end(),
                 [](const WindowEntry& a, const WindowEntry& b) {
                     return !a.isMinimized && b.isMinimized;
                 });
+            for (const auto& w : g.windows)
+                m_knownTopWindows.insert(w.hwnd);
         }
         return ctx.groups;
     }
@@ -982,11 +1088,16 @@ namespace winrings
         }
 
         HICON hIcon = nullptr;
-        DWORD_PTR res = 0;
-        if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 40, &res) && res)
-            hIcon = reinterpret_cast<HICON>(res);
-        else if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 40, &res) && res)
-            hIcon = reinterpret_cast<HICON>(res);
+        DWORD winPid = 0;
+        GetWindowThreadProcessId(hwnd, &winPid);
+        if (winPid != GetCurrentProcessId())
+        {
+            DWORD_PTR res = 0;
+            if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 40, &res) && res)
+                hIcon = reinterpret_cast<HICON>(res);
+            else if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 40, &res) && res)
+                hIcon = reinterpret_cast<HICON>(res);
+        }
         if (!hIcon)
             hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICON));
         if (!hIcon)
@@ -1086,35 +1197,66 @@ namespace winrings
     void WindowTracker::ArmLaunchForegroundPromotion(DWORD durationMs) noexcept
     {
         m_pendingLaunchExpireTick = GetTickCount64() + static_cast<ULONGLONG>(durationMs);
+        SyncLiveWindowHooks();
+        if (m_eventWindow)
+            SetTimer(m_eventWindow, kLaunchPromoteTimerId, durationMs + 50u, nullptr);
     }
 
     void WindowTracker::ActivateWindow(HWND target, bool centerOnActiveMonitor, bool pointerFollow)
     {
-        m_pendingLaunchExpireTick = 0;
+        if (m_pendingLaunchExpireTick > 0)
+        {
+            m_pendingLaunchExpireTick = 0;
+            if (m_eventWindow)
+                KillTimer(m_eventWindow, kLaunchPromoteTimerId);
+            SyncLiveWindowHooks();
+        }
         CancelPointerGlide();
         if (!target || !IsWindow(target))
             return;
 
         const bool wasIconic = IsIconic(target) != FALSE;
+        DWORD tgtPid = 0;
+        GetWindowThreadProcessId(target, &tgtPid);
+        AllowSetForegroundWindow(tgtPid ? tgtPid : ASFW_ANY);
+
         if (wasIconic)
-            ShowWindow(target, SW_RESTORE);
+            ShowWindowAsync(target, SW_RESTORE);
 
         if (centerOnActiveMonitor)
             CenterWindowOnCursorMonitor(target);
 
-        if (!SetForegroundWindow(target))
+        // SetForegroundWindow is asynchronous across processes: do NOT test GetForegroundWindow()
+        // immediately or attach to tgtTid with synchronous SetWindowPos (which stalls 15-45ms on Chrome/Steam).
+        bool activated = (SetForegroundWindow(target) != FALSE);
+        if (!activated)
         {
+            // Harmless VK_NONAME (0xE8) input unlocks Windows' ForegroundLockTimeout cleanly in ~0.5ms
+            // without attaching thread input queues or touching Alt/menu-bar state.
+            INPUT unlockTap[2]{};
+            unlockTap[0].type = INPUT_KEYBOARD;
+            unlockTap[0].ki.wVk = kForegroundUnlockVk;
+            unlockTap[0].ki.dwExtraInfo = kWinRingsInjectedExtra;
+            unlockTap[1].type = INPUT_KEYBOARD;
+            unlockTap[1].ki.wVk = kForegroundUnlockVk;
+            unlockTap[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            unlockTap[1].ki.dwExtraInfo = kWinRingsInjectedExtra;
+            SendInput(2, unlockTap, sizeof(INPUT));
+            activated = (SetForegroundWindow(target) != FALSE);
+        }
+        if (!activated)
+        {
+            // Fallback: attach briefly to outgoing foreground thread only (never target thread, never blocking SetWindowPos).
             HWND fg = GetForegroundWindow();
             const DWORD curTid = GetCurrentThreadId();
             const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-            const DWORD tgtTid = GetWindowThreadProcessId(target, nullptr);
             const bool attFg = fgTid && fgTid != curTid && AttachThreadInput(curTid, fgTid, TRUE) != FALSE;
-            const bool attTgt = tgtTid && tgtTid != curTid && tgtTid != fgTid && AttachThreadInput(curTid, tgtTid, TRUE) != FALSE;
-            BringWindowToTop(target);
-            SetForegroundWindow(target);
-            if (attTgt) AttachThreadInput(curTid, tgtTid, FALSE);
-            if (attFg) AttachThreadInput(curTid, fgTid, FALSE);
+            activated = (SetForegroundWindow(target) != FALSE);
+            if (attFg)
+                AttachThreadInput(curTid, fgTid, FALSE);
         }
+        if (!activated)
+            SwitchToThisWindow(target, TRUE);
 
         SwapActiveHistory(target);
 
@@ -1187,6 +1329,7 @@ namespace winrings
             if (plan.shouldGlide)
             {
                 m_gliding = true;
+                m_glidingAtomic.store(true, std::memory_order_release);
                 m_glideTargetHwnd = target;
                 m_glideStart = start;
                 m_glideLastExpected = start;
@@ -1206,6 +1349,7 @@ namespace winrings
         if (m_gliding && m_eventWindow)
             KillTimer(m_eventWindow, kGlideTimerId);
         m_gliding = false;
+        m_glidingAtomic.store(false, std::memory_order_release);
         m_glideTargetHwnd = nullptr;
         m_glideStep = 0;
     }

@@ -14,6 +14,7 @@
 #include <unordered_set>
 
 #include "../shared/IconScaleMath.h"
+#include "../shared/RuntimePerfMath.h"
 #include "../shared/SearchMatch.h"
 #include "AppIndex.h"
 
@@ -114,12 +115,86 @@ namespace winrings
             return name;
         }
 
+        std::mutex g_rbCacheMutex;
+        bool g_rbCacheValid = false;
+        bool g_rbCacheFull = false;
+        bool g_rbRefreshInFlight = false;
+        ULONGLONG g_rbCacheTick = 0;
+
+        void InvalidateRecycleBinCache() noexcept
+        {
+            std::lock_guard<std::mutex> lock(g_rbCacheMutex);
+            g_rbCacheValid = false;
+            g_rbCacheTick = 0;
+        }
+
+        void RefreshRecycleBinAsync()
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_rbCacheMutex);
+                if (g_rbRefreshInFlight)
+                    return;
+                g_rbRefreshInFlight = true;
+            }
+            std::thread([]() {
+                const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                bool full = false;
+                SHQUERYRBINFO info{ sizeof(info) };
+                if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info)))
+                    full = info.i64NumItems > 0;
+                const ULONGLONG now = GetTickCount64();
+                {
+                    std::lock_guard<std::mutex> lock(g_rbCacheMutex);
+                    g_rbCacheFull = full;
+                    g_rbCacheTick = now;
+                    g_rbCacheValid = true;
+                    g_rbRefreshInFlight = false;
+                }
+                if (SUCCEEDED(hrCo))
+                    CoUninitialize();
+            }).detach();
+        }
+
         bool IsRecycleBinFull()
         {
+            const ULONGLONG now = GetTickCount64();
+            bool haveCached = false;
+            bool cachedVal = false;
+            bool fresh = false;
+            {
+                std::lock_guard<std::mutex> lock(g_rbCacheMutex);
+                haveCached = g_rbCacheValid;
+                cachedVal = g_rbCacheFull;
+                fresh = ShouldReuseTtlCache(g_rbCacheValid, now, g_rbCacheTick, kRecycleBinCacheTtlMs);
+            }
+            if (fresh)
+                return cachedVal;
+            if (haveCached)
+            {
+                // Return last known state in <1us and refresh SHQueryRecycleBinW on a worker thread.
+                RefreshRecycleBinAsync();
+                return cachedVal;
+            }
+            bool full = false;
             SHQUERYRBINFO info{ sizeof(info) };
             if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info)))
-                return info.i64NumItems > 0;
-            return false;
+                full = info.i64NumItems > 0;
+            {
+                std::lock_guard<std::mutex> lock(g_rbCacheMutex);
+                g_rbCacheFull = full;
+                g_rbCacheTick = now;
+                g_rbCacheValid = true;
+            }
+            return full;
+        }
+
+        uint64_t QueryFileWriteTime(const std::wstring& path) noexcept
+        {
+            WIN32_FILE_ATTRIBUTE_DATA attr{};
+            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr))
+                return 0ull;
+            return (static_cast<uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32) |
+                static_cast<uint64_t>(attr.ftLastWriteTime.dwLowDateTime);
         }
 
         Microsoft::WRL::ComPtr<IWICBitmapSource> LoadImageFromFileWic(
@@ -127,6 +202,26 @@ namespace winrings
         {
             if (!wic || path.empty())
                 return nullptr;
+
+            struct CachedFileIcon
+            {
+                uint64_t writeTime = 0;
+                Microsoft::WRL::ComPtr<IWICBitmapSource> bmp;
+            };
+            static std::mutex s_fileIconMutex;
+            static std::unordered_map<std::wstring, CachedFileIcon> s_fileIconCache;
+            const std::wstring key = ToLowerFold(path);
+            const uint64_t writeTime = QueryFileWriteTime(path);
+            if (writeTime != 0ull)
+            {
+                std::lock_guard<std::mutex> lock(s_fileIconMutex);
+                if (auto it = s_fileIconCache.find(key); it != s_fileIconCache.end() &&
+                    it->second.writeTime == writeTime && it->second.bmp)
+                {
+                    return it->second.bmp;
+                }
+            }
+
             Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
             if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
                 WICDecodeMetadataCacheOnLoad, decoder.GetAddressOf())) || !decoder)
@@ -166,7 +261,21 @@ namespace winrings
             if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
                 return nullptr;
-            return converter;
+
+            // Materialize into an in-memory IWICBitmap so the underlying file handle closes immediately.
+            Microsoft::WRL::ComPtr<IWICBitmap> memBmp;
+            Microsoft::WRL::ComPtr<IWICBitmapSource> result = converter;
+            if (SUCCEEDED(wic->CreateBitmapFromSource(converter.Get(), WICBitmapCacheOnLoad, memBmp.GetAddressOf())) && memBmp)
+                result = memBmp;
+
+            if (writeTime != 0ull)
+            {
+                std::lock_guard<std::mutex> lock(s_fileIconMutex);
+                if (s_fileIconCache.size() >= 128)
+                    s_fileIconCache.clear();
+                s_fileIconCache[key] = CachedFileIcon{ writeTime, result };
+            }
+            return result;
         }
 
         Microsoft::WRL::ComPtr<ID2D1Factory> GetSharedWicD2DFactory()
@@ -483,7 +592,84 @@ namespace winrings
             return bmp;
         }
 
-        void PopulateFolderSubItems(RingSlot& folderSlot, const std::wstring& folderPath, int maxItems, WindowTracker& tracker)
+        struct CachedFolderSnapshot
+        {
+            uint64_t dirWriteTime = 0;
+            ULONGLONG cachedTick = 0;
+            std::vector<RingSlot> items;
+        };
+
+        std::mutex g_folderCacheMutex;
+        std::unordered_map<std::wstring, CachedFolderSnapshot> g_folderCache;
+        std::unordered_set<std::wstring> g_folderRefreshInFlight;
+
+        Microsoft::WRL::ComPtr<IWICBitmapSource> ExtractShellIconOnWorkerWic(
+            IWICImagingFactory* wic, const std::wstring& path)
+        {
+            if (!wic || path.empty())
+                return nullptr;
+            Microsoft::WRL::ComPtr<IShellItem> shellItem;
+            if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(shellItem.GetAddressOf()))) || !shellItem)
+                return nullptr;
+            Microsoft::WRL::ComPtr<IShellItemImageFactory> imgFactory;
+            if (FAILED(shellItem.As(&imgFactory)) || !imgFactory)
+                return nullptr;
+            HBITMAP hbm = nullptr;
+            HRESULT hr = imgFactory->GetImage(SIZE{ 128, 128 }, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, &hbm);
+            if (FAILED(hr) || !hbm)
+                hr = imgFactory->GetImage(SIZE{ 128, 128 }, SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY, &hbm);
+            if (FAILED(hr) || !hbm)
+                return nullptr;
+
+            BITMAP bm{};
+            Microsoft::WRL::ComPtr<IWICBitmapSource> out;
+            if (GetObjectW(hbm, sizeof(bm), &bm) != 0 && bm.bmWidth > 0 && bm.bmHeight > 0)
+            {
+                WICBitmapAlphaChannelOption alphaOpt = (bm.bmBitsPixel == 32) ? WICBitmapUseAlpha : WICBitmapIgnoreAlpha;
+                Microsoft::WRL::ComPtr<IWICBitmap> wicBmp;
+                if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(hbm, nullptr, alphaOpt, wicBmp.GetAddressOf())) && wicBmp)
+                {
+                    Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+                    if (SUCCEEDED(wic->CreateFormatConverter(conv.GetAddressOf())) && conv &&
+                        SUCCEEDED(conv->Initialize(wicBmp.Get(), GUID_WICPixelFormat32bppPBGRA,
+                            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+                    {
+                        Microsoft::WRL::ComPtr<IWICBitmapSource> src = conv;
+                        UINT w = 0, h = 0;
+                        if (SUCCEEDED(src->GetSize(&w, &h)) && w >= 64u && h >= 64u && w <= 512u && h <= 512u)
+                        {
+                            const UINT stride = w * 4u;
+                            std::vector<uint8_t> pixels(static_cast<size_t>(stride) * h, 0u);
+                            if (SUCCEEDED(src->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data())))
+                            {
+                                const IconCropBox crop = DetectPaddedOrFramedIconCrop(
+                                    pixels.data(), static_cast<int>(w), static_cast<int>(h), static_cast<int>(stride));
+                                if (crop.needsCrop)
+                                {
+                                    Microsoft::WRL::ComPtr<IWICBitmapClipper> clipper;
+                                    if (SUCCEEDED(wic->CreateBitmapClipper(clipper.GetAddressOf())) && clipper)
+                                    {
+                                        const WICRect rc{ crop.x, crop.y, crop.width, crop.height };
+                                        if (SUCCEEDED(clipper->Initialize(src.Get(), &rc)))
+                                            src = clipper;
+                                    }
+                                }
+                            }
+                        }
+                        Microsoft::WRL::ComPtr<IWICBitmap> memBmp;
+                        if (SUCCEEDED(wic->CreateBitmapFromSource(src.Get(), WICBitmapCacheOnLoad, memBmp.GetAddressOf())) && memBmp)
+                            out = memBmp;
+                        else
+                            out = src;
+                    }
+                }
+            }
+            DeleteObject(hbm);
+            return out;
+        }
+
+        std::vector<RingSlot> ScanFolderEntries(
+            const std::wstring& folderPath, int maxItems, WindowTracker* tracker, IWICImagingFactory* workerWic)
         {
             struct DirEntry
             {
@@ -496,9 +682,10 @@ namespace winrings
             std::vector<DirEntry> entries;
             const std::wstring pattern = folderPath + L"\\*";
             WIN32_FIND_DATAW fd{};
-            HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+            HANDLE find = FindFirstFileExW(
+                pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
             if (find == INVALID_HANDLE_VALUE)
-                return;
+                return {};
 
             do
             {
@@ -525,6 +712,8 @@ namespace winrings
 
             const int eagerIconLimit = std::clamp(maxItems, 1, 6);
             constexpr int kMaxFolderScrollItems = 64;
+            std::vector<RingSlot> result;
+            result.reserve((std::min)(entries.size(), static_cast<size_t>(kMaxFolderScrollItems)));
             for (int i = 0; i < static_cast<int>(entries.size()) && i < kMaxFolderScrollItems; ++i)
             {
                 RingSlot sub;
@@ -533,9 +722,106 @@ namespace winrings
                 sub.label = entries[i].name;
                 sub.pathOrUrl = entries[i].fullPath;
                 if (i < eagerIconLimit)
-                    sub.iconBitmap = tracker.GetShellIconBitmap(entries[i].fullPath);
+                {
+                    if (tracker)
+                        sub.iconBitmap = tracker->GetShellIconBitmap(entries[i].fullPath);
+                    else if (workerWic)
+                        sub.iconBitmap = ExtractShellIconOnWorkerWic(workerWic, entries[i].fullPath);
+                }
                 sub.isPinned = false;
-                folderSlot.subItems.push_back(std::move(sub));
+                result.push_back(std::move(sub));
+            }
+            return result;
+        }
+
+        void RefreshFolderCacheAsync(
+            const std::wstring& folderPath, int maxItems, HWND notifyHwnd, UINT notifyMsg)
+        {
+            const std::wstring cacheKey = ToLowerFold(folderPath);
+            if (cacheKey.empty())
+                return;
+            {
+                std::lock_guard<std::mutex> lock(g_folderCacheMutex);
+                if (!g_folderRefreshInFlight.insert(cacheKey).second)
+                    return;
+            }
+            std::thread([folderPath, cacheKey, maxItems, notifyHwnd, notifyMsg]() {
+                const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+                CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                    IID_PPV_ARGS(wic.GetAddressOf()));
+
+                const uint64_t writeTime = QueryFileWriteTime(folderPath);
+                auto items = ScanFolderEntries(folderPath, maxItems, nullptr, wic.Get());
+                const ULONGLONG nowTick = GetTickCount64();
+
+                {
+                    std::lock_guard<std::mutex> lock(g_folderCacheMutex);
+                    if (g_folderCache.size() >= 16)
+                        g_folderCache.clear();
+                    g_folderCache[cacheKey] = CachedFolderSnapshot{ writeTime, nowTick, std::move(items) };
+                    g_folderRefreshInFlight.erase(cacheKey);
+                }
+
+                if (notifyHwnd && notifyMsg && IsWindow(notifyHwnd))
+                    PostMessageW(notifyHwnd, notifyMsg, 0, 0);
+
+                wic.Reset();
+                if (SUCCEEDED(hrCo))
+                    CoUninitialize();
+            }).detach();
+        }
+
+        void PopulateFolderSubItems(
+            RingSlot& folderSlot,
+            const std::wstring& folderPath,
+            int maxItems,
+            WindowTracker& tracker,
+            HWND notifyHwnd,
+            UINT notifyMsg)
+        {
+            const std::wstring cacheKey = ToLowerFold(folderPath);
+            const uint64_t currentWriteTime = QueryFileWriteTime(folderPath);
+            const ULONGLONG nowTick = GetTickCount64();
+
+            bool foundCached = false;
+            bool isFresh = false;
+            {
+                std::lock_guard<std::mutex> lock(g_folderCacheMutex);
+                if (auto it = g_folderCache.find(cacheKey); it != g_folderCache.end())
+                {
+                    foundCached = true;
+                    isFresh = ShouldReuseFolderCache(true, it->second.dirWriteTime, currentWriteTime,
+                        nowTick, it->second.cachedTick, kFolderCacheMaxAgeMs);
+                    folderSlot.subItems = it->second.items;
+                    folderSlot.folderSubItemsLoaded = true;
+                }
+            }
+            if (foundCached)
+            {
+                if (!isFresh)
+                    RefreshFolderCacheAsync(folderPath, maxItems, notifyHwnd, notifyMsg);
+                return;
+            }
+
+            // Complete cold miss: if caller supports async completion, do a <1ms directory scan without
+            // blocking on 6x IShellItemImageFactory calls (~55ms) and populate icons asynchronously.
+            if (notifyHwnd && notifyMsg)
+            {
+                folderSlot.subItems = ScanFolderEntries(folderPath, maxItems, nullptr, nullptr);
+                folderSlot.folderSubItemsLoaded = true;
+                RefreshFolderCacheAsync(folderPath, maxItems, notifyHwnd, notifyMsg);
+                return;
+            }
+
+            folderSlot.subItems = ScanFolderEntries(folderPath, maxItems, &tracker, nullptr);
+            folderSlot.folderSubItemsLoaded = true;
+            if (currentWriteTime != 0ull)
+            {
+                std::lock_guard<std::mutex> lock(g_folderCacheMutex);
+                if (g_folderCache.size() >= 16)
+                    g_folderCache.clear();
+                g_folderCache[cacheKey] = CachedFolderSnapshot{ currentWriteTime, nowTick, folderSlot.subItems };
             }
         }
 
@@ -561,6 +847,13 @@ namespace winrings
 
         std::wstring GetLocalizedRecycleBinName()
         {
+            static std::mutex s_nameMutex;
+            static std::wstring s_cachedName;
+            {
+                std::lock_guard<std::mutex> lock(s_nameMutex);
+                if (!s_cachedName.empty())
+                    return s_cachedName;
+            }
             std::wstring name = L"Recycle Bin";
             PIDLIST_ABSOLUTE pidl = nullptr;
             if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &pidl)) && pidl)
@@ -573,6 +866,10 @@ namespace winrings
                     CoTaskMemFree(display);
                 }
                 CoTaskMemFree(pidl);
+            }
+            {
+                std::lock_guard<std::mutex> lock(s_nameMutex);
+                s_cachedName = name;
             }
             return name;
         }
@@ -722,7 +1019,8 @@ namespace winrings
                 slot.iconBitmap = tracker.GetShellIconBitmap(expanded);
                 if (cfg.kind == SlotKind::Folder)
                 {
-                    PopulateFolderSubItems(slot, expanded, slot.maxFolderItems, tracker);
+                    // Defer Downloads/Folder directory enumeration until hovered or searched so ring open has 0 disk I/O.
+                    slot.folderSubItemsLoaded = false;
                     CollectMatchingExplorerWindows(running, slot.windows, [&](const std::wstring& title) {
                         return SlotModel::ExplorerWindowMatchesFolder(title, expanded);
                     });
@@ -932,6 +1230,36 @@ namespace winrings
         return slot;
     }
 
+    void SlotModel::EnsureFolderSubItemsLoaded(
+        RingSlot& folderSlot, WindowTracker& tracker, HWND notifyHwnd, UINT notifyMsg)
+    {
+        if (folderSlot.kind != SlotKind::Folder || folderSlot.folderSubItemsLoaded || folderSlot.pathOrUrl.empty())
+            return;
+        PopulateFolderSubItems(folderSlot, folderSlot.pathOrUrl, folderSlot.maxFolderItems, tracker, notifyHwnd, notifyMsg);
+        for (const auto& sub : folderSlot.subItems)
+            AddAliasUnique(folderSlot.secondarySearchAliases, sub.label);
+    }
+
+    void SlotModel::PrefetchPinnedFoldersAsync(
+        const SwitcherConfig& config, HWND notifyHwnd, UINT notifyMsg)
+    {
+        RefreshRecycleBinAsync();
+        std::unordered_set<std::wstring> scheduled;
+        for (const auto& prof : config.profiles)
+        {
+            for (const auto& pin : prof.pinnedSlots)
+            {
+                if (pin.kind != SlotKind::Folder || pin.pathOrUrl.empty())
+                    continue;
+                const std::wstring expanded = ExpandEnv(pin.pathOrUrl);
+                if (expanded.empty())
+                    continue;
+                if (scheduled.insert(ToLowerFold(expanded)).second)
+                    RefreshFolderCacheAsync(expanded, pin.maxFolderItems, notifyHwnd, notifyMsg);
+            }
+        }
+    }
+
     void SlotModel::LaunchPathOrUrl(const std::wstring& pathOrUrl, const std::wstring& arguments, bool runAsAdmin)
     {
         if (pathOrUrl.empty())
@@ -1078,7 +1406,10 @@ namespace winrings
         op.wFunc = FO_DELETE;
         op.pFrom = doubleNull.c_str();
         op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-        return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+        const bool ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+        if (ok)
+            InvalidateRecycleBinCache();
+        return ok;
     }
 
     bool SlotModel::CopyFilesToFolder(const std::vector<std::wstring>& paths, const std::wstring& destFolder)
@@ -1103,8 +1434,11 @@ namespace winrings
 
     bool SlotModel::EmptyRecycleBin(HWND ownerHwnd)
     {
-        return SUCCEEDED(SHEmptyRecycleBinW(ownerHwnd, nullptr,
+        const bool ok = SUCCEEDED(SHEmptyRecycleBinW(ownerHwnd, nullptr,
             SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND));
+        if (ok)
+            InvalidateRecycleBinCache();
+        return ok;
     }
 
     void SlotModel::FetchFaviconAsync(
